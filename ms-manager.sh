@@ -18,7 +18,7 @@
 # ============================================================================
 set -u
 
-VERSION="1.0.0"
+VERSION="1.1.0"
 REPO="${MS_MANAGER_REPO:-andrewzinkyaw/ms-manager}"
 BRANCH="${MS_MANAGER_BRANCH:-main}"
 DB_URL="${MS_MANAGER_DB_URL:-https://raw.githubusercontent.com/$REPO/$BRANCH/database.txt}"
@@ -26,7 +26,7 @@ DB_URL="${MS_MANAGER_DB_URL:-https://raw.githubusercontent.com/$REPO/$BRANCH/dat
 CONFIG_DIR="/etc/msmanager"
 KEY_FILE="$CONFIG_DIR/.key"
 LICENSE_CACHE="$CONFIG_DIR/.license"   # KEY|EXPIRY_DATE  (offline fallback only)
-USERS_DB="$CONFIG_DIR/users.db"        # username|expiry_date|created_date
+USERS_DB="$CONFIG_DIR/users.db"        # username|expiry|created|limit_sessions|quota_gb (limit/quota 0 = unlimited; old 3-field lines still work)
 DNSTT_DIR="$CONFIG_DIR/dnstt"
 DNSTT_INFO="$DNSTT_DIR/dnstt_info.conf"  # nameserver + pubkey
 TELEGRAM="t.me/andrew_ms_7"
@@ -207,11 +207,42 @@ db_remove() {
     grep -v -E "^$1\\|" "$USERS_DB" > "$tmp" 2>/dev/null || true
     mv "$tmp" "$USERS_DB"
 }
-db_update() { # db_update <username> <expiry>
+db_field() { # db_field <username> <field-number> — prints field or empty
+    local line
+    line="$(db_get "$1")"
+    [[ -n "$line" ]] || return 0
+    echo "$line" | cut -d'|' -f"$2"
+}
+db_update() { # db_update <username> <expiry> [limit] [quota_gb]
+    # keeps the old limit/quota when the new ones are not given
+    local old limit quota created
+    old="$(db_get "$1")"
+    limit="${3:-$(echo "$old" | cut -d'|' -f4)}"
+    quota="${4:-$(echo "$old" | cut -d'|' -f5)}"
+    limit="${limit:-0}"; quota="${quota:-0}"
     db_remove "$1"
-    local created
     created="$(date +%F)"
-    echo "$1|$2|$created" >> "$USERS_DB"
+    echo "$1|$2|$created|$limit|$quota" >> "$USERS_DB"
+}
+# remove per-user extras (limits.conf line, iptables counting rule, quota lock)
+remove_user_extras() {
+    local user="$1"
+    sed -i "/^$user[[:space:]]\+-[[:space:]]\+maxlogins/d" /etc/security/limits.conf 2>/dev/null || true
+    iptables -D OUTPUT -m owner --uid-owner "$user" -m comment --comment "msm-$user" -j ACCEPT 2>/dev/null || true
+    sed -i "/^$user$/d" "$CONFIG_DIR/quota-locked" 2>/dev/null || true
+}
+session_count() { # session_count <username> — active sshd sessions (0 if none)
+    local n=0 w=0
+    n="$(pgrep -fc "sshd: $1@" 2>/dev/null || echo 0)"
+    w="$(who -u 2>/dev/null | awk -v u="$1" '$1 == u' | wc -l)"
+    [[ "$w" -gt "$n" ]] && n="$w"
+    echo "$n"
+}
+traffic_used_bytes() { # traffic_used_bytes <username> — iptables OUTPUT counter bytes (0 if unavailable)
+    iptables -L OUTPUT -v -n -x 2>/dev/null | awk -v tag="msm-$1" '$0 ~ tag { print $2; exit }' | grep -E '^[0-9]+$' || echo 0
+}
+fmt_gb() { # fmt_gb <bytes> — e.g. 1.23
+    awk -v b="${1:-0}" 'BEGIN { printf "%.2f", b / 1073741824 }'
 }
 
 days_left() { # days_left <YYYY-MM-DD> — may be negative
@@ -249,55 +280,215 @@ select_user() {
 #  System account: no home (-M), no shell (/usr/sbin/nologin) — tunnel only.
 # ============================================================================
 ssh_create_user() {
-    local user="" pass="" pass2="" days="" expiry=""
+    local user="" pass="" pass2="" days="" expiry="" pw_choice="" limit="" quota=""
     echo -e "${C_BOLD}--- Create SSH User ---${C_RESET}"
     read -r -p "Username (a-z, 3-32 chars): " user
     user="$(echo "$user" | tr -d ' \r\n')"
     [[ "$user" =~ ^[a-z_][a-z0-9_-]{2,31}$ ]] || { err "Bad username. Use lowercase letters/numbers, start with a letter."; return 1; }
     if id "$user" >/dev/null 2>&1; then err "User '$user' already exists on the system."; return 1; fi
     if [[ -n "$(db_get "$user")" ]]; then err "User '$user' is already in the database."; return 1; fi
-    read -r -s -p "Password (Enter = random): " pass; echo
-    if [[ -z "$pass" ]]; then
+    echo "Password ဘယ်လိုပေးမလဲ?"
+    echo "  [1] ကိုယ်တိုင်ရိုက်မယ်"
+    echo "  [2] Random ထုတ်ပေးမယ်"
+    read -r -p "Choose [1]: " pw_choice
+    pw_choice="${pw_choice:-1}"
+    if [[ "$pw_choice" == "2" ]]; then
         pass="$(tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 10)"
         info "Random password generated."
     else
+        read -r -s -p "Password: " pass; echo
+        [[ -n "$pass" ]] || { err "Password is empty."; return 1; }
         read -r -s -p "Password again: " pass2; echo
         [[ "$pass" == "$pass2" ]] || { err "Passwords do not match."; return 1; }
     fi
     read -r -p "Days valid [30]: " days
     days="${days:-30}"
     [[ "$days" =~ ^[0-9]+$ ]] && [[ "$days" -ge 1 && "$days" -le 365 ]] || { err "Days must be 1-365."; return 1; }
+    read -r -p "Max sessions at once [1] (0 = unlimited): " limit
+    limit="${limit:-1}"
+    [[ "$limit" =~ ^[0-9]+$ ]] || { err "Limit must be a number (0 = unlimited)."; return 1; }
+    read -r -p "Traffic quota GB [0 = unlimited]: " quota
+    quota="${quota:-0}"
+    [[ "$quota" =~ ^[0-9]+$ ]] || { err "Quota must be a number of GB (0 = unlimited)."; return 1; }
     expiry="$(date -d "+$days days" +%F)"
     useradd -M -s /usr/sbin/nologin "$user" || { err "useradd failed."; return 1; }
     echo "$user:$pass" | chpasswd || { err "Setting password failed."; userdel "$user" 2>/dev/null; return 1; }
     chage -E "$expiry" "$user" || warn "chage failed — expiry may not be enforced."
-    db_update "$user" "$expiry"
+    db_update "$user" "$expiry" "$limit" "$quota"
+    apply_session_limit "$user" "$limit"
+    [[ "$quota" != "0" ]] && ensure_traffic_checker "$user"
     echo
     echo -e "${C_GREEN}  SSH account created${C_RESET}"
     echo "  Server  : $(vps_ip) : 22"
     echo "  Username: $user"
     echo "  Password: $pass"
     echo "  Expiry  : $expiry ($days days)"
+    echo "  Sessions: $([[ "$limit" == "0" ]] && echo unlimited || echo "$limit")"
+    echo "  Quota   : $([[ "$quota" == "0" ]] && echo unlimited || echo "${quota} GB")"
     echo
     warn "Password ကို တစ်ခါတည်း မှတ်ထားပါ — script မှာ password သိမ်းမထားဘူး။"
 }
 
 ssh_list_users() {
-    local count=0 line user exp created left status
+    local count=0 line user exp created left status limit quota used sess
     echo -e "${C_BOLD}--- SSH Users ---${C_RESET}"
-    printf "  %-16s %-12s %-8s %s\n" "USERNAME" "EXPIRY" "DAYS" "STATUS"
-    while IFS='|' read -r user exp created; do
+    printf "  %-14s %-11s %-5s %-5s %-5s %-14s %s\n" "USERNAME" "EXPIRY" "DAYS" "SESS" "LIMIT" "TRAFFIC (USED/LIMIT)" "STATUS"
+    while IFS='|' read -r user exp created limit quota; do
         [[ -z "$user" || "$user" == \#* ]] && continue
         count=$((count+1))
+        limit="${limit:-0}"; quota="${quota:-0}"
         left="$(days_left "$exp")"
+        sess="$(session_count "$user")"
         if ! id "$user" >/dev/null 2>&1; then status="NOT ON SYSTEM";
+        elif grep -qx "$user" "$CONFIG_DIR/quota-locked" 2>/dev/null; then status="QUOTA-EXCEEDED";
         elif passwd -S "$user" 2>/dev/null | grep -q " L "; then status="LOCKED";
         elif [[ "$left" -lt 0 ]]; then status="EXPIRED";
+        elif [[ "$sess" -gt 0 ]]; then status="ONLINE";
         else status="ACTIVE"; fi
-        printf "  %-16s %-12s %-8s %s\n" "$user" "$exp" "$left" "$status"
+        if [[ "$quota" == "0" ]]; then
+            printf "  %-14s %-11s %-5s %-5s %-5s %-14s %s\n" "$user" "$exp" "$left" "$sess" "$([[ "$limit" == "0" ]] && echo "∞" || echo "$limit")" "unlimited" "$status"
+        else
+            used="$(traffic_used_bytes "$user")"
+            printf "  %-14s %-11s %-5s %-5s %-5s %-14s %s\n" "$user" "$exp" "$left" "$sess" "$([[ "$limit" == "0" ]] && echo "∞" || echo "$limit")" "$(fmt_gb "$used")/${quota} GB" "$status"
+        fi
     done < "$USERS_DB"
     [[ "$count" -eq 0 ]] && echo "  (no users yet)"
-    echo "  Total: $count"
+    echo "  Total: $count   (Traffic counts reset on reboot / iptables flush)"
+}
+
+ssh_online_users() {
+    local count=0 online=0 user sess line
+    echo -e "${C_BOLD}--- Online Users (active SSH sessions) ---${C_RESET}"
+    while IFS='|' read -r user _rest; do
+        [[ -z "$user" || "$user" == \#* ]] && continue
+        count=$((count+1))
+        sess="$(session_count "$user")"
+        if [[ "$sess" -gt 0 ]]; then
+            online=$((online+1))
+            line="$(who -u 2>/dev/null | awk -v u="$user" '$1 == u { print $3, $4, $5; exit }')"
+            printf "  %-16s sessions: %-3s %s\n" "$user" "$sess" "${line:-}"
+        fi
+    done < "$USERS_DB"
+    echo "  Online: $online / $count users"
+    [[ "$online" -eq 0 ]] && echo "  (nobody online right now)"
+}
+
+ssh_change_password() {
+    local user="" pass="" pass2=""
+    echo -e "${C_BOLD}--- Change User Password ---${C_RESET}"
+    user="$(select_user "Which user")" || return 0
+    user="$(echo "$user" | tr -d ' \r\n')"
+    [[ -n "$user" ]] || return 0
+    id "$user" >/dev/null 2>&1 || { err "User '$user' is not on the system."; return 1; }
+    read -r -s -p "New password: " pass; echo
+    [[ -n "$pass" ]] || { err "Password is empty."; return 1; }
+    read -r -s -p "New password again: " pass2; echo
+    [[ "$pass" == "$pass2" ]] || { err "Passwords do not match."; return 1; }
+    echo "$user:$pass" | chpasswd && ok "Password for '$user' changed." || err "chpasswd failed."
+}
+
+# apply_session_limit <user> <limit> — writes /etc/security/limits.conf (maxlogins).
+# Needs UsePAM yes in sshd (default on Ubuntu). 0 = remove the limit.
+apply_session_limit() {
+    local user="$1" limit="$2"
+    remove_user_extras_limit_only "$user" 2>/dev/null || true
+    if [[ "$limit" != "0" && -n "$limit" ]]; then
+        echo "$user - maxlogins $limit" >> /etc/security/limits.conf
+    fi
+}
+remove_user_extras_limit_only() {
+    sed -i "/^$1[[:space:]]\+-[[:space:]]\+maxlogins/d" /etc/security/limits.conf 2>/dev/null || true
+}
+
+ssh_set_limit() {
+    local user="" limit="" cur=""
+    echo -e "${C_BOLD}--- Set Connection Limit (max sessions at once) ---${C_RESET}"
+    user="$(select_user "Which user")" || return 0
+    user="$(echo "$user" | tr -d ' \r\n')"
+    [[ -n "$user" ]] || return 0
+    cur="$(db_field "$user" 4)"; cur="${cur:-0}"
+    echo "Current limit: $([[ "$cur" == "0" ]] && echo unlimited || echo "$cur")"
+    read -r -p "New limit [1] (0 = unlimited): " limit
+    limit="${limit:-1}"
+    [[ "$limit" =~ ^[0-9]+$ ]] || { err "Limit must be a number (0 = unlimited)."; return 1; }
+    db_update "$user" "$(db_field "$user" 2)" "$limit"
+    apply_session_limit "$user" "$limit"
+    ok "User '$user': max sessions = $([[ "$limit" == "0" ]] && echo unlimited || echo "$limit")."
+    info "Note: maxlogins works through PAM — sshd needs UsePAM yes (Ubuntu default)."
+}
+
+# ensure_traffic_checker [user] — installs the 5-min quota checker + cron once,
+# and adds an iptables counting rule for the user (skipped if iptables is unusable).
+ensure_traffic_checker() {
+    local checker="/usr/local/bin/msmanager-traffic.sh"
+    if [[ ! -x "$checker" ]]; then
+        cat > "$checker" <<'TRAFFIC_EOF'
+#!/bin/bash
+# MS Manager traffic-quota checker (runs every 5 min from cron).
+# Locks users whose iptables OUTPUT bytes exceed their quota in users.db.
+CONFIG_DIR="/etc/msmanager"
+USERS_DB="$CONFIG_DIR/users.db"
+LOG="/var/log/msmanager-traffic.log"
+[[ -f "$USERS_DB" ]] || exit 0
+command -v iptables >/dev/null 2>&1 || exit 0
+iptables -L OUTPUT -v -n -x >/dev/null 2>&1 || exit 0
+while IFS='|' read -r user _exp _created _limit quota; do
+    [[ -z "$user" || "$user" == \#* ]] && continue
+    [[ "${quota:-0}" == "0" || -z "$quota" ]] && continue
+    id "$user" >/dev/null 2>&1 || continue
+    # make sure the counting rule exists (idempotent)
+    iptables -C OUTPUT -m owner --uid-owner "$user" -m comment --comment "msm-$user" -j ACCEPT 2>/dev/null \
+        || iptables -I OUTPUT -m owner --uid-owner "$user" -m comment --comment "msm-$user" -j ACCEPT 2>/dev/null || continue
+    used="$(iptables -L OUTPUT -v -n -x 2>/dev/null | awk -v tag="msm-$user" '$0 ~ tag { print $2; exit }')"
+    [[ "$used" =~ ^[0-9]+$ ]] || continue
+    limit_bytes=$(( quota * 1073741824 ))
+    if [[ "$used" -ge "$limit_bytes" ]]; then
+        if ! grep -qx "$user" "$CONFIG_DIR/quota-locked" 2>/dev/null; then
+            usermod -L "$user" 2>/dev/null
+            pkill -u "$user" 2>/dev/null || true
+            echo "$user" >> "$CONFIG_DIR/quota-locked"
+            echo "$(date '+%F %T') quota exceeded: $user used ${used}B / ${quota}GB — locked" >> "$LOG"
+        fi
+    fi
+done < "$USERS_DB"
+TRAFFIC_EOF
+        chmod +x "$checker"
+        if ! command -v crontab >/dev/null 2>&1; then
+            info "Installing cron..."
+            apt-get update -qq >/dev/null 2>&1 || true
+            apt-get install -y -qq cron >/dev/null 2>&1 || true
+        fi
+        (crontab -l 2>/dev/null | grep -v "msmanager-traffic.sh"; echo "*/5 * * * * $checker >/dev/null 2>&1") | crontab - 2>/dev/null || warn "Could not install cron — quota checker will not run automatically."
+    fi
+    if [[ -n "${1:-}" ]]; then
+        iptables -C OUTPUT -m owner --uid-owner "$1" -m comment --comment "msm-$1" -j ACCEPT 2>/dev/null \
+            || iptables -I OUTPUT -m owner --uid-owner "$1" -m comment --comment "msm-$1" -j ACCEPT 2>/dev/null \
+            || warn "iptables counting rule could not be added (iptables may be blocked on this VPS) — quota is saved and will be enforced when iptables works."
+    fi
+}
+
+ssh_set_quota() {
+    local user="" quota="" cur=""
+    echo -e "${C_BOLD}--- Set Traffic Quota ---${C_RESET}"
+    user="$(select_user "Which user")" || return 0
+    user="$(echo "$user" | tr -d ' \r\n')"
+    [[ -n "$user" ]] || return 0
+    cur="$(db_field "$user" 5)"; cur="${cur:-0}"
+    echo "Current quota: $([[ "$cur" == "0" ]] && echo unlimited || echo "${cur} GB")"
+    read -r -p "New quota GB [0 = unlimited]: " quota
+    quota="${quota:-0}"
+    [[ "$quota" =~ ^[0-9]+$ ]] || { err "Quota must be a number of GB (0 = unlimited)."; return 1; }
+    db_update "$user" "$(db_field "$user" 2)" "" "$quota"
+    if [[ "$quota" == "0" ]]; then
+        # remove only the traffic parts (keep the session limit)
+        iptables -D OUTPUT -m owner --uid-owner "$user" -m comment --comment "msm-$user" -j ACCEPT 2>/dev/null || true
+        sed -i "/^$user$/d" "$CONFIG_DIR/quota-locked" 2>/dev/null || true
+        ok "User '$user': quota removed (unlimited)."
+    else
+        ensure_traffic_checker "$user"
+        ok "User '$user': quota = ${quota} GB. Checked every 5 min — user is locked when exceeded."
+        info "Note: traffic counts reset on reboot / iptables flush."
+    fi
 }
 
 ssh_delete_user() {
@@ -310,6 +501,7 @@ ssh_delete_user() {
     [[ "$ans" == "y" || "$ans" == "Y" ]] || { info "Cancelled."; return 0; }
     pkill -u "$user" 2>/dev/null || true
     userdel -f "$user" 2>/dev/null || warn "userdel reported a problem (user may already be gone)."
+    remove_user_extras "$user"
     db_remove "$user"
     ok "User '$user' deleted."
 }
@@ -367,12 +559,96 @@ ssh_cleanup_expired() {
         if [[ "$left" -lt 0 ]]; then
             pkill -u "$user" 2>/dev/null || true
             userdel -f "$user" 2>/dev/null || true
+            remove_user_extras "$user"
             db_remove "$user"
             echo "  removed: $user (expired $exp)"
             removed=$((removed+1))
         fi
     done < "$USERS_DB"
     ok "Cleanup done — $removed expired user(s) removed."
+}
+
+# ============================================================================
+#  SSH BANNER
+#  Static banner file shown by sshd before login (Banner directive), plus a
+#  dynamic MOTD shown on interactive login with the user's expiry/quota.
+# ============================================================================
+banner_enable() {
+    echo -e "${C_BOLD}--- Enable SSH Banner ---${C_RESET}"
+    if ! command -v sshd >/dev/null 2>&1; then
+        info "Installing openssh-server..."
+        apt-get update -qq >/dev/null 2>&1 || true
+        apt-get install -y -qq openssh-server >/dev/null 2>&1 || { err "Could not install openssh-server."; return 1; }
+    fi
+    mkdir -p /etc/ssh/sshd_config.d "$CONFIG_DIR"
+    if [[ ! -f "$CONFIG_DIR/banner.txt" ]]; then
+        cat > "$CONFIG_DIR/banner.txt" <<'BANNER_EOF'
+==================================================
+  MS Manager — VPN Service
+  Support: t.me/andrew_ms_7
+  Unauthorized access is prohibited.
+==================================================
+BANNER_EOF
+    fi
+    printf 'Banner /etc/msmanager/banner.txt\n' > /etc/ssh/sshd_config.d/msmanager.conf
+    if [[ -f /etc/ssh/sshd_config ]] && ! grep -q "^Include /etc/ssh/sshd_config.d" /etc/ssh/sshd_config; then
+        printf 'Include /etc/ssh/sshd_config.d/*.conf\n' | cat - /etc/ssh/sshd_config > /tmp/msm-sshd_config && mv /tmp/msm-sshd_config /etc/ssh/sshd_config
+    fi
+    # dynamic MOTD for interactive logins (expiry / quota / sessions of $USER)
+    cat > /etc/update-motd.d/99-msmanager <<'MOTD_EOF'
+#!/bin/sh
+# MS Manager — dynamic login info (runs on interactive SSH login)
+USER_DB="/etc/msmanager/users.db"
+[ -f "$USER_DB" ] || exit 0
+U="${PAM_USER:-$USER}"
+[ -z "$U" ] && U="$(logname 2>/dev/null)"
+[ -z "$U" ] && exit 0
+line=$(grep -E "^${U}\|" "$USER_DB" 2>/dev/null | head -n1)
+[ -n "$line" ] || exit 0
+exp=$(echo "$line" | cut -d'|' -f2)
+quota=$(echo "$line" | cut -d'|' -f5)
+echo "----------------------------------------"
+echo "  MS Manager — Welcome, $U"
+echo "  Expiry : $exp"
+if [ "$quota" = "0" ] || [ -z "$quota" ]; then echo "  Quota  : unlimited"; else echo "  Quota  : ${quota} GB"; fi
+echo "----------------------------------------"
+MOTD_EOF
+    chmod +x /etc/update-motd.d/99-msmanager 2>/dev/null || true
+    sshd -t 2>/dev/null || { err "sshd config check failed — banner NOT enabled. Check: sshd -t"; return 1; }
+    systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null || service ssh restart 2>/dev/null || warn "Could not restart sshd — restart it manually for the banner to appear."
+    ok "SSH banner enabled."
+    echo "Edit the text with: SSH Banner menu → Edit Banner Text"
+}
+
+banner_disable() {
+    rm -f /etc/ssh/sshd_config.d/msmanager.conf /etc/update-motd.d/99-msmanager
+    systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null || service ssh restart 2>/dev/null || true
+    ok "SSH banner disabled."
+}
+
+banner_menu() {
+    local c="" ed=""
+    while true; do
+        echo
+        echo -e "${C_BOLD}=== SSH Banner ===${C_RESET}"
+        if [[ -f /etc/ssh/sshd_config.d/msmanager.conf ]]; then echo "  Status: ENABLED"; else echo "  Status: disabled"; fi
+        echo "  [1] Enable Banner"
+        echo "  [2] Show Banner Text"
+        echo "  [3] Edit Banner Text"
+        echo "  [4] Disable Banner"
+        echo "  [0] Back"
+        read -r -p "Choose: " c
+        case "$c" in
+            1) banner_enable; press_enter ;;
+            2) [[ -f "$CONFIG_DIR/banner.txt" ]] && cat "$CONFIG_DIR/banner.txt" || echo "(no banner file yet — enable it first)"; press_enter ;;
+            3) ed="${EDITOR:-nano}"; "$ed" "$CONFIG_DIR/banner.txt" 2>/dev/null || { err "Editor not available ($ed)."; press_enter; continue; }
+               systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null || true
+               ok "Banner updated."; press_enter ;;
+            4) banner_disable; press_enter ;;
+            0) return 0 ;;
+            *) err "Invalid option." ;;
+        esac
+    done
 }
 
 ssh_menu() {
@@ -382,19 +658,29 @@ ssh_menu() {
         echo -e "${C_BOLD}=== SSH User Management ===${C_RESET}"
         echo "  [1] Create User"
         echo "  [2] List Users"
-        echo "  [3] Delete User"
-        echo "  [4] Renew User"
-        echo "  [5] Lock / Unlock User"
-        echo "  [6] Cleanup Expired Users"
+        echo "  [3] Online Users"
+        echo "  [4] Delete User"
+        echo "  [5] Renew User"
+        echo "  [6] Change Password"
+        echo "  [7] Lock / Unlock User"
+        echo "  [8] Set Connection Limit"
+        echo "  [9] Set Traffic Quota"
+        echo "  [10] SSH Banner"
+        echo "  [11] Cleanup Expired Users"
         echo "  [0] Back"
         read -r -p "Choose: " c
         case "$c" in
             1) ssh_create_user; press_enter ;;
             2) ssh_list_users; press_enter ;;
-            3) ssh_delete_user; press_enter ;;
-            4) ssh_renew_user; press_enter ;;
-            5) ssh_lock_unlock; press_enter ;;
-            6) ssh_cleanup_expired; press_enter ;;
+            3) ssh_online_users; press_enter ;;
+            4) ssh_delete_user; press_enter ;;
+            5) ssh_renew_user; press_enter ;;
+            6) ssh_change_password; press_enter ;;
+            7) ssh_lock_unlock; press_enter ;;
+            8) ssh_set_limit; press_enter ;;
+            9) ssh_set_quota; press_enter ;;
+            10) banner_menu ;;
+            11) ssh_cleanup_expired; press_enter ;;
             0) return 0 ;;
             *) err "Invalid option." ;;
         esac

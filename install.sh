@@ -26,7 +26,7 @@ done
 TMP_DIR="$(mktemp -d)" || fail "Cannot create temp dir."
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-info "Downloading MS Manager v1.0.0 from $REPO..."
+info "Downloading MS Manager v1.1.0 from $REPO..."
 curl -fLsS -o "$TMP_DIR/ms-manager.sh" "$BASE/ms-manager.sh" \
     || fail "Download failed: $BASE/ms-manager.sh — is the repo + file public yet?"
 bash -n "$TMP_DIR/ms-manager.sh" || fail "Downloaded script failed syntax check. Aborting."

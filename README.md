@@ -1,4 +1,4 @@
-# MS Manager v1.0.0
+# MS Manager v1.1.0
 
 VPS manager for SSH + SlowDNS (DNSTT) + V2Ray / 3X-UI — with a **license-key database you control yourself**.
 
@@ -33,9 +33,16 @@ MS-CUSTOMER-01|2026-06-30|45.1.2.3
 
 | Menu | Features |
 |---|---|
-| 1. SSH User Management | Create / List / Delete / Renew / Lock-Unlock / Cleanup expired. Users are tunnel-only (`nologin`, no home). Expiry enforced with `chage`. Stored in `/etc/msmanager/users.db`. |
+| 1. SSH User Management | Create (password: own or random) / List (sessions, limit, traffic) / Online Users / Delete / Renew / Change Password / Lock-Unlock / Set Connection Limit / Set Traffic Quota / SSH Banner / Cleanup expired. Users are tunnel-only (`nologin`, no home). Expiry enforced with `chage`. Stored in `/etc/msmanager/users.db` (`username\|expiry\|created\|limit\|quota_gb`). |
 | 2. SlowDNS (DNSTT) | Install dnstt-server (binary, or builds from Go source if download fails), generates keypair, systemd service on UDP 53, prints nameserver + public key for MS VPN / MS Net. Status / Restart / Uninstall. |
 | 3. V2Ray / 3X-UI Panel | One-click install of 3X-UI (recommended) or legacy X-UI via their official installers. Panel status. |
+
+### v1.1 notes
+
+- **Online users:** counts active `sshd:` sessions per user (`pgrep` + `who`). Shown in List as SESS/STATUS=ONLINE and in the Online Users menu.
+- **Connection limit:** per-user `maxlogins` in `/etc/security/limits.conf` (needs `UsePAM yes` in sshd — Ubuntu default). Default 1 at creation, 0 = unlimited. Removed automatically when the user is deleted.
+- **Traffic quota:** per-user GB. Enforced by `/usr/local/bin/msmanager-traffic.sh` every 5 min via cron, using iptables `owner` + `comment` counting rules on OUTPUT. When exceeded, the user is locked (`usermod -L`) and sessions killed. Counters reset on reboot / iptables flush. If iptables is blocked on the VPS, the quota is saved but cannot be enforced — the script warns about this instead of failing.
+- **SSH banner:** static banner (`/etc/msmanager/banner.txt`, shown by sshd before login) + dynamic MOTD (`/etc/update-motd.d/99-msmanager`, shows expiry/quota on interactive login). Enable / Show / Edit / Disable from the SSH Banner menu. Requires openssh-server (installed automatically if missing).
 | 4. System Info | OS, VPS IP, uptime, user count, service status. |
 | 5. Backup | `users.db` + license cache + SlowDNS keys → `/root/msmanager-backup-*.tar.gz` |
 | 6./7. License | Show current key/expiry, change key. |
