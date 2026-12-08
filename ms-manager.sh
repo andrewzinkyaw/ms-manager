@@ -18,7 +18,7 @@
 # ============================================================================
 set -u
 
-VERSION="1.1.0"
+VERSION="1.2.0"
 REPO="${MS_MANAGER_REPO:-andrewzinkyaw/ms-manager}"
 BRANCH="${MS_MANAGER_BRANCH:-main}"
 DB_URL="${MS_MANAGER_DB_URL:-https://raw.githubusercontent.com/$REPO/$BRANCH/database.txt}"
@@ -34,7 +34,7 @@ TELEGRAM="t.me/andrew_ms_7"
 # --- colours ---
 C_RESET="\033[0m"; C_BOLD="\033[1m"
 C_GREEN="\033[1;32m"; C_RED="\033[1;31m"; C_YELLOW="\033[1;33m"
-C_CYAN="\033[1;36m"; C_BLUE="\033[1;34m"; C_DIM="\033[2m"; C_GOLD="\033[1;33m"
+C_CYAN="\033[1;36m"; C_BLUE="\033[1;34m"; C_DIM="\033[2m"; C_GOLD="\033[1;33m"; C_PURPLE="\033[1;35m"
 
 info()  { echo -e "${C_CYAN}[i]${C_RESET} $*"; }
 ok()    { echo -e "${C_GREEN}[OK]${C_RESET} $*"; }
@@ -232,9 +232,12 @@ remove_user_extras() {
     sed -i "/^$user$/d" "$CONFIG_DIR/quota-locked" 2>/dev/null || true
 }
 session_count() { # session_count <username> — active sshd sessions (0 if none)
-    local n=0 w=0
-    n="$(pgrep -fc "sshd: $1@" 2>/dev/null || echo 0)"
-    w="$(who -u 2>/dev/null | awk -v u="$1" '$1 == u' | wc -l)"
+    # NOTE: pgrep -c prints 0 AND exits 1 when nothing matches, so never
+    # use `$(pgrep -c ... || echo 0)` — it captures "0\n0" and breaks $(( )).
+    local n w
+    n="$(pgrep -fc "sshd: $1@" 2>/dev/null | tr -d ' \n\r')"
+    w="$(who -u 2>/dev/null | awk -v u="$1" '$1 == u' | wc -l | tr -d ' ')"
+    n="${n:-0}"; w="${w:-0}"
     [[ "$w" -gt "$n" ]] && n="$w"
     echo "$n"
 }
@@ -296,10 +299,16 @@ ssh_create_user() {
         pass="$(tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 10)"
         info "Random password generated."
     else
-        read -r -s -p "Password: " pass; echo
-        [[ -n "$pass" ]] || { err "Password is empty."; return 1; }
-        read -r -s -p "Password again: " pass2; echo
-        [[ "$pass" == "$pass2" ]] || { err "Passwords do not match."; return 1; }
+        # Visible entry (not silent): a typo in a hidden prompt + backspace
+        # is the usual cause of "passwords do not match". Show it, confirm it.
+        while true; do
+            read -r -p "Password (မြင်ရအောင် ရိုက်ပါ): " pass
+            [[ -n "$pass" ]] || { err "Password is empty."; continue; }
+            echo "  Password: $pass"
+            read -r -p "ဒီ password မှန်လား? (Y/n): " _ans
+            [[ "$_ans" == "n" || "$_ans" == "N" ]] && continue
+            break
+        done
     fi
     read -r -p "Days valid [30]: " days
     days="${days:-30}"
@@ -380,10 +389,14 @@ ssh_change_password() {
     user="$(echo "$user" | tr -d ' \r\n')"
     [[ -n "$user" ]] || return 0
     id "$user" >/dev/null 2>&1 || { err "User '$user' is not on the system."; return 1; }
-    read -r -s -p "New password: " pass; echo
-    [[ -n "$pass" ]] || { err "Password is empty."; return 1; }
-    read -r -s -p "New password again: " pass2; echo
-    [[ "$pass" == "$pass2" ]] || { err "Passwords do not match."; return 1; }
+    while true; do
+        read -r -p "New password (မြင်ရအောင် ရိုက်ပါ): " pass
+        [[ -n "$pass" ]] || { err "Password is empty."; continue; }
+        echo "  Password: $pass"
+        read -r -p "ဒီ password မှန်လား? (Y/n): " _ans
+        [[ "$_ans" == "n" || "$_ans" == "N" ]] && continue
+        break
+    done
     echo "$user:$pass" | chpasswd && ok "Password for '$user' changed." || err "chpasswd failed."
 }
 
@@ -651,41 +664,6 @@ banner_menu() {
     done
 }
 
-ssh_menu() {
-    local c=""
-    while true; do
-        echo
-        echo -e "${C_BOLD}=== SSH User Management ===${C_RESET}"
-        echo "  [1] Create User"
-        echo "  [2] List Users"
-        echo "  [3] Online Users"
-        echo "  [4] Delete User"
-        echo "  [5] Renew User"
-        echo "  [6] Change Password"
-        echo "  [7] Lock / Unlock User"
-        echo "  [8] Set Connection Limit"
-        echo "  [9] Set Traffic Quota"
-        echo "  [10] SSH Banner"
-        echo "  [11] Cleanup Expired Users"
-        echo "  [0] Back"
-        read -r -p "Choose: " c
-        case "$c" in
-            1) ssh_create_user; press_enter ;;
-            2) ssh_list_users; press_enter ;;
-            3) ssh_online_users; press_enter ;;
-            4) ssh_delete_user; press_enter ;;
-            5) ssh_renew_user; press_enter ;;
-            6) ssh_change_password; press_enter ;;
-            7) ssh_lock_unlock; press_enter ;;
-            8) ssh_set_limit; press_enter ;;
-            9) ssh_set_quota; press_enter ;;
-            10) banner_menu ;;
-            11) ssh_cleanup_expired; press_enter ;;
-            0) return 0 ;;
-            *) err "Invalid option." ;;
-        esac
-    done
-}
 
 # ============================================================================
 #  SlowDNS (DNSTT)
@@ -905,7 +883,7 @@ show_system() {
     local os="" ip="" users=0
     os="$(grep -E '^PRETTY_NAME=' /etc/os-release 2>/dev/null | cut -d'"' -f2)"
     ip="$(vps_ip)"
-    users="$(grep -c -v '^$' "$USERS_DB" 2>/dev/null || echo 0)"
+    users="$(grep -c -v '^$' "$USERS_DB" 2>/dev/null | tr -d ' \n\r')"; users="${users:-0}"
     echo -e "${C_BOLD}--- System ---${C_RESET}"
     echo "OS       : ${os:-unknown}"
     echo "VPS IP   : ${ip:-unknown}"
@@ -924,45 +902,175 @@ backup_users() {
 }
 
 # ============================================================================
+#  BANDWIDTH / TRAFFIC MONITOR / IMPORT / UNINSTALL
+# ============================================================================
+view_bandwidth() {
+    local user quota used total=0
+    echo -e "${C_BOLD}--- User Bandwidth (iptables OUTPUT counters) ---${C_RESET}"
+    printf "  %-16s %-14s %-10s %s\n" "USERNAME" "USED" "QUOTA" "STATUS"
+    while IFS='|' read -r user _exp _created _limit quota; do
+        [[ -z "$user" || "$user" == \#* ]] && continue
+        quota="${quota:-0}"
+        used="$(traffic_used_bytes "$user")"
+        total=$((total + used))
+        if [[ "$quota" == "0" ]]; then
+            printf "  %-16s %-14s %-10s %s\n" "$user" "$(fmt_gb "$used") GB" "unlimited" ""
+        else
+            printf "  %-16s %-14s %-10s %s\n" "$user" "$(fmt_gb "$used") GB" "${quota} GB" "$([ "$used" -ge $((quota * 1073741824)) ] && echo "EXCEEDED" || echo "")"
+        fi
+    done < "$USERS_DB"
+    echo "  Total used (all users): $(fmt_gb "$total") GB"
+    echo "  (Counts reset on reboot / iptables flush)"
+}
+
+traffic_monitor_lite() {
+    local iface rx tx
+    echo -e "${C_BOLD}--- Traffic Monitor (Lite) ---${C_RESET}"
+    iface="$(ip route 2>/dev/null | awk '/^default/ { print $5; exit }')"
+    if [[ -n "$iface" && -f /proc/net/dev ]]; then
+        rx="$(awk -v i="$iface" '$1 == i":" { print $2 }' /proc/net/dev)"
+        tx="$(awk -v i="$iface" '$1 == i":" { print $10 }' /proc/net/dev)"
+        echo "Interface $iface — RX: $(fmt_gb "${rx:-0}") GB, TX: $(fmt_gb "${tx:-0}") GB (since boot)"
+    fi
+    if command -v vnstat >/dev/null 2>&1; then
+        vnstat -s 2>/dev/null | head -n 12
+    fi
+    echo
+    view_bandwidth
+}
+
+import_users() {
+    local candidates=() u uid ans days expiry
+    echo -e "${C_BOLD}--- Import Existing System Users ---${C_RESET}"
+    echo "  (For VPSs that already have SSH users, e.g. from Channel404.)"
+    while IFS=':' read -r u _x uid _rest; do
+        [[ "$uid" -ge 1000 && "$uid" -le 60000 ]] || continue
+        [[ "$u" == "nobody" || "$u" == "ubuntu" ]] && continue
+        id "$u" >/dev/null 2>&1 || continue
+        [[ -n "$(db_get "$u")" ]] && continue
+        candidates+=("$u")
+    done < /etc/passwd
+    [[ "${#candidates[@]}" -gt 0 ]] || { info "No importable system users found (all already in the database)."; return 0; }
+    echo "  Found: ${candidates[*]}"
+    read -r -p "Days valid for imported users [30]: " days
+    days="${days:-30}"
+    [[ "$days" =~ ^[0-9]+$ ]] && [[ "$days" -ge 1 && "$days" -le 365 ]] || { err "Days must be 1-365."; return 1; }
+    expiry="$(date -d "+$days days" +%F)"
+    for u in "${candidates[@]}"; do
+        chage -E "$expiry" "$u" 2>/dev/null || true
+        db_update "$u" "$expiry" 1 0
+        apply_session_limit "$u" 1
+        echo "  imported: $u (exp $expiry, limit 1)"
+    done
+    ok "Imported ${#candidates[@]} user(s). Their passwords stay as they were."
+}
+
+uninstall_manager() {
+    local ans=""
+    echo -e "${C_RED}${C_BOLD}--- Uninstall MS Manager ---${C_RESET}"
+    echo "  This removes: menu command, /etc/msmanager, cron quota checker,"
+    echo "  SSH banner, iptables counting rules. System SSH users are KEPT."
+    read -r -p "Really uninstall? (y/N): " ans
+    [[ "$ans" == "y" || "$ans" == "Y" ]] || { info "Cancelled."; return 0; }
+    (crontab -l 2>/dev/null | grep -v "msmanager-traffic.sh") | crontab - 2>/dev/null || true
+    rm -f /usr/local/bin/msmanager-traffic.sh /usr/local/bin/menu /usr/local/bin/msmanager
+    rm -f /etc/ssh/sshd_config.d/msmanager.conf /etc/update-motd.d/99-msmanager
+    systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null || true
+    while IFS='|' read -r u _rest; do
+        [[ -z "$u" || "$u" == \#* ]] && continue
+        iptables -D OUTPUT -m owner --uid-owner "$u" -m comment --comment "msm-$u" -j ACCEPT 2>/dev/null || true
+    done < "$USERS_DB" 2>/dev/null
+    rm -rf "$CONFIG_DIR"
+    echo "MS Manager uninstalled. Bye."
+    exit 0
+}
+
+# ============================================================================
 #  BANNER + MAIN MENU
 # ============================================================================
 show_banner() {
+    local os up mem online users load lic_exp
+    os="$(grep -E '^PRETTY_NAME=' /etc/os-release 2>/dev/null | cut -d'"' -f2)"
+    up="$(uptime -p 2>/dev/null | sed 's/^up //')"
+    mem="$(free 2>/dev/null | awk '/^Mem:/ { if ($2>0) printf "%.2f%% Used", $3/$2*100; else print "-"}')"
+    online=0; users=0
+    while IFS='|' read -r _u _rest; do
+        [[ -z "$_u" || "$_u" == \#* ]] && continue
+        users=$((users+1)); online=$((online + $(session_count "$_u")))
+    done < "$USERS_DB" 2>/dev/null
+    load="$(cut -d' ' -f1 /proc/loadavg 2>/dev/null)"
+    lic_exp="$(cut -d'|' -f2 "$LICENSE_CACHE" 2>/dev/null)"
     clear
-    echo -e "${C_GOLD}${C_BOLD}"
-    echo "  __  __ ____    __  __"
-    echo " |  \/  / ___|  |  \/  | __ _ _ __   __ _  __ _  ___ _ __"
-    echo " | |\/| \___ \  | |\/| |/ _\` | '_ \ / _\` |/ _\` |/ _ \ '__|"
-    echo " | |  | |___) | | |  | | (_| | | | | (_| | (_| |  __/ |"
-    echo " |_|  |_|____/  |_|  |_|\__,_|_| |_|\__,_|\__, |\___|_|"
-    echo "                                         |___/"
+    echo -e "${C_PURPLE}${C_BOLD}"
+    echo " __  __ ____    __  __    _    _   _    _    ____ _____ ____  "
+    echo "|  \/  / ___|  |  \/  |  / \  | \ | |  / \  / ___| ____|  _ \ "
+    echo "| |\/| \___ \  | |\/| | / _ \ |  \| | / _ \| |  _|  _| | |_) |"
+    echo "| |  | |___) | | |  | |/ ___ \| |\  |/ ___ \ |_| | |___|  _ < "
+    echo "|_|  |_|____/  |_|  |_/_/   \_\_| \_/_/   \_\____|_____|_| \_\ "
     echo -e "${C_RESET}"
-    echo -e "  ${C_BOLD}MS Manager v$VERSION${C_RESET}  ${C_DIM}— SSH • SlowDNS • V2Ray/3X-UI${C_RESET}"
-    echo -e "  VPS: ${C_CYAN}$(vps_ip)${C_RESET}   Support: ${C_CYAN}$TELEGRAM${C_RESET}"
-    echo -e "  ${C_DIM}──────────────────────────────────────────────${C_RESET}"
+    echo -e "           ${C_CYAN}${C_BOLD}PREMIUM SSH & VPN SERVICES${C_RESET}"
+    echo -e "           ${C_GOLD}Developed by: MS (t.me/andrew_ms_7)${C_RESET}"
+    echo -e "  ${C_DIM}----------------------------------------------------------------${C_RESET}"
+    echo -e "  ${C_GOLD}System License Expiry : ${C_RESET}${lic_exp:-unknown} ${C_GREEN}(Verified)${C_RESET}"
+    echo -e "  ${C_DIM}----------------------------------------------------------------${C_RESET}"
+    printf "  %-10s %-22s | %-10s %s\n" "OS" "${os:-unknown}" "Uptime:" "${up:-unknown}"
+    printf "  %-10s %-22s | %-10s %s\n" "Memory" "$mem" "Online Sessions:" "$online"
+    printf "  %-10s %-22s | %-10s %s\n" "Users" "$users Managed Accounts" "Sys Load (1m):" "$load"
+    echo -e "  ${C_BLUE}________________________________________________________________${C_RESET}"
+}
+
+menu_row() { # menu_row <n1> <label1> <n2> <label2> — second pair optional
+    if [[ -z "${3:-}" ]]; then
+        printf "   ${C_GREEN}[%2s]${C_RESET} %s\n" "$1" "$2"
+    else
+        printf "   ${C_GREEN}[%2s]${C_RESET} %-26s ${C_GREEN}[%2s]${C_RESET} %s\n" "$1" "$2" "$3" "$4"
+    fi
 }
 
 main_menu() {
     local c=""
     while true; do
         show_banner
-        echo "  [1] SSH User Management"
-        echo "  [2] SlowDNS (DNSTT)"
-        echo "  [3] V2Ray / 3X-UI Panel"
-        echo "  [4] System Info"
-        echo "  [5] Backup Users + Settings"
-        echo "  [6] License Info"
-        echo "  [7] Change License Key"
-        echo "  [0] Exit"
+        echo -e "  ${C_PURPLE}═══════[ ${C_RESET}${C_BOLD}👤 USER MANAGEMENT${C_RESET} ${C_PURPLE}]═══════${C_RESET}"
+        menu_row 1 "Create New User" 7 "Lock / Unlock User"
+        menu_row 2 "List Managed Users" 8 "Set Connection Limit"
+        menu_row 3 "Online Users" 9 "Set Traffic Quota"
+        menu_row 4 "Delete User" 10 "View User Bandwidth"
+        menu_row 5 "Renew User Account" 11 "Import Existing Users"
+        menu_row 6 "Change Password" 12 "Cleanup Expired Users"
+        echo -e "  ${C_PURPLE}═══════[ ${C_RESET}${C_BOLD}🌐 VPN & PROTOCOLS${C_RESET} ${C_PURPLE}]═══════${C_RESET}"
+        menu_row 13 "SlowDNS (DNSTT) Manager" 15 "Traffic Monitor (Lite)"
+        menu_row 14 "V2Ray / 3X-UI Panel" "" ""
+        echo -e "  ${C_PURPLE}═══════[ ${C_RESET}${C_BOLD}⚙️  SYSTEM SETTINGS${C_RESET} ${C_PURPLE}]═══════${C_RESET}"
+        menu_row 16 "SSH Banner Config" 19 "Change License Key"
+        menu_row 17 "Backup User Data" 20 "System Info"
+        menu_row 18 "License Info" "" ""
+        echo -e "  ${C_RED}═══════[ ${C_RESET}${C_BOLD}🔥 DANGER ZONE${C_RESET} ${C_RED}]═══════${C_RESET}"
+        menu_row 99 "Uninstall MS Manager" 0 "Exit"
         echo
-        read -r -p "Choose: " c
+        read -r -p "👉 Select an option: " c
         case "$c" in
-            1) ssh_menu ;;
-            2) dnstt_menu ;;
-            3) xui_menu ;;
-            4) show_system; press_enter ;;
-            5) backup_users; press_enter ;;
-            6) license_info; press_enter ;;
-            7) change_key; press_enter ;;
+            1) ssh_create_user; press_enter ;;
+            2) ssh_list_users; press_enter ;;
+            3) ssh_online_users; press_enter ;;
+            4) ssh_delete_user; press_enter ;;
+            5) ssh_renew_user; press_enter ;;
+            6) ssh_change_password; press_enter ;;
+            7) ssh_lock_unlock; press_enter ;;
+            8) ssh_set_limit; press_enter ;;
+            9) ssh_set_quota; press_enter ;;
+            10) view_bandwidth; press_enter ;;
+            11) import_users; press_enter ;;
+            12) ssh_cleanup_expired; press_enter ;;
+            13) dnstt_menu ;;
+            14) xui_menu ;;
+            15) traffic_monitor_lite; press_enter ;;
+            16) banner_menu ;;
+            17) backup_users; press_enter ;;
+            18) license_info; press_enter ;;
+            19) change_key; press_enter ;;
+            20) show_system; press_enter ;;
+            99) uninstall_manager; press_enter ;;
             0) echo "Bye."; exit 0 ;;
             *) err "Invalid option."; sleep 1 ;;
         esac

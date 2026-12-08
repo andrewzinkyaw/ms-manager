@@ -19,6 +19,3 @@
 MS-ANDREW-001|2027-12-31|ANY
 # Example IP-locked customer key (edit IP + date, then uncomment):
 # MS-CUSTOMER-01|2026-06-30|45.1.2.3
-
-MS-ANDREW-001|2027-12-31|ANY
-MS-TEST-001|2027-12-31|152.42.239.71

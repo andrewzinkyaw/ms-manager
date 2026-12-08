@@ -1,4 +1,4 @@
-# MS Manager v1.1.0
+# MS Manager v1.2.0
 
 VPS manager for SSH + SlowDNS (DNSTT) + V2Ray / 3X-UI — with a **license-key database you control yourself**.
 
@@ -33,9 +33,16 @@ MS-CUSTOMER-01|2026-06-30|45.1.2.3
 
 | Menu | Features |
 |---|---|
-| 1. SSH User Management | Create (password: own or random) / List (sessions, limit, traffic) / Online Users / Delete / Renew / Change Password / Lock-Unlock / Set Connection Limit / Set Traffic Quota / SSH Banner / Cleanup expired. Users are tunnel-only (`nologin`, no home). Expiry enforced with `chage`. Stored in `/etc/msmanager/users.db` (`username\|expiry\|created\|limit\|quota_gb`). |
+| 1. SSH User Management | Create (password: own — typed visibly + confirmed — or random) / List (sessions, limit, traffic) / Online Users / Delete / Renew / Change Password / Lock-Unlock / Set Connection Limit / Set Traffic Quota / View User Bandwidth / Import Existing Users / Cleanup expired. Users are tunnel-only (`nologin`, no home). Expiry enforced with `chage`. Stored in `/etc/msmanager/users.db` (`username\|expiry\|created\|limit\|quota_gb`). |
 | 2. SlowDNS (DNSTT) | Install dnstt-server (binary, or builds from Go source if download fails), generates keypair, systemd service on UDP 53, prints nameserver + public key for MS VPN / MS Net. Status / Restart / Uninstall. |
 | 3. V2Ray / 3X-UI Panel | One-click install of 3X-UI (recommended) or legacy X-UI via their official installers. Panel status. |
+
+### v1.2 notes
+
+- **UI (Channel404-style):** big ASCII banner, license expiry line, live header (OS, uptime, memory %, online sessions, managed users, load 1m), flat grouped menu — USER MANAGEMENT / VPN & PROTOCOLS / SYSTEM SETTINGS / DANGER ZONE.
+- **Password fix:** own passwords are now typed **visibly** and shown back for a Y/n confirm. The old silent (`read -s`) double-entry failed when a typo/backspace made the two entries differ — that was the "own password always wrong" bug.
+- **Import Existing Users:** picks up system users (UID 1000–60000) not yet in the database — for VPSs already running Channel404 — sets 30d expiry + limit 1, keeps their passwords.
+- **Uninstall (99):** removes menu binaries, /etc/msmanager, cron checker, banner, iptables rules. System SSH users are kept.
 
 ### v1.1 notes
 
