@@ -1,0 +1,21 @@
+# MS Manager — License Database
+# Format: KEY|EXPIRY_DATE|ALLOWED_IP
+#   KEY         — license key (give one per customer / VPS)
+#   EXPIRY_DATE — YYYY-MM-DD. After this date the key stops working.
+#   ALLOWED_IP  — ANY (key works on any VPS) or one VPS public IP
+#                 (key only works on that VPS — use this for paid keys!)
+#
+# HOW TO ADD A KEY (from your phone):
+#   1. Edit this file on GitHub, add one line, commit.
+#   2. The VPS checks this file live on every `menu` run — no reinstall needed.
+# HOW TO REVOKE A KEY: delete its line and commit. It stops working at once.
+#
+# SECURITY WARNING: if this repo is PUBLIC, anyone can read the keys below.
+#   -> For paid keys ALWAYS set ALLOWED_IP to the customer's VPS IP, never ANY.
+#   -> Keep your own master key IP-locked too if you can, or rotate it often.
+#   -> Never put a real password here — this file holds LICENSE keys only.
+#
+# Your master key — CHANGE the key value after your first install:
+MS-ANDREW-001|2027-12-31|ANY
+# Example IP-locked customer key (edit IP + date, then uncomment):
+# MS-CUSTOMER-01|2026-06-30|45.1.2.3

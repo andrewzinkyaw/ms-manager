@@ -1,0 +1,710 @@
+#!/bin/bash
+# ============================================================================
+#  MS Manager v1.0.0 — VPS Manager (SSH + SlowDNS + V2Ray/3X-UI)
+#  by Andrew (MS Net / MS VPN) — https://t.me/andrew_ms_7
+#
+#  License keys are checked against YOUR OWN database file:
+#    https://raw.githubusercontent.com/andrewzinkyaw/ms-manager/main/database.txt
+#  Format per line:  KEY|EXPIRY_DATE|ALLOWED_IP
+#    e.g.  MS-ANDREW-001|2027-12-31|ANY
+#          MS-CUSTOMER-01|2026-06-30|45.1.2.3
+#  Add a line = new key. Delete a line = revoke that key.
+#  ALLOWED_IP = ANY (any VPS) or one VPS public IP (key only works there).
+#
+#  Override the database URL (for testing / a private mirror):
+#    MS_MANAGER_DB_URL="https://example.com/database.txt" menu
+#  Override the repo used by install.sh:
+#    MS_MANAGER_REPO="andrewzinkyaw/ms-manager"
+# ============================================================================
+set -u
+
+VERSION="1.0.0"
+REPO="${MS_MANAGER_REPO:-andrewzinkyaw/ms-manager}"
+BRANCH="${MS_MANAGER_BRANCH:-main}"
+DB_URL="${MS_MANAGER_DB_URL:-https://raw.githubusercontent.com/$REPO/$BRANCH/database.txt}"
+
+CONFIG_DIR="/etc/msmanager"
+KEY_FILE="$CONFIG_DIR/.key"
+LICENSE_CACHE="$CONFIG_DIR/.license"   # KEY|EXPIRY_DATE  (offline fallback only)
+USERS_DB="$CONFIG_DIR/users.db"        # username|expiry_date|created_date
+DNSTT_DIR="$CONFIG_DIR/dnstt"
+DNSTT_INFO="$DNSTT_DIR/dnstt_info.conf"  # nameserver + pubkey
+TELEGRAM="t.me/andrew_ms_7"
+
+# --- colours ---
+C_RESET="\033[0m"; C_BOLD="\033[1m"
+C_GREEN="\033[1;32m"; C_RED="\033[1;31m"; C_YELLOW="\033[1;33m"
+C_CYAN="\033[1;36m"; C_BLUE="\033[1;34m"; C_DIM="\033[2m"; C_GOLD="\033[1;33m"
+
+info()  { echo -e "${C_CYAN}[i]${C_RESET} $*"; }
+ok()    { echo -e "${C_GREEN}[OK]${C_RESET} $*"; }
+warn()  { echo -e "${C_YELLOW}[!]${C_RESET} $*"; }
+err()   { echo -e "${C_RED}[x]${C_RESET} $*" >&2; }
+press_enter() { echo; read -r -p "Enter နှိပ်ပြီး ဆက်ပါ... " _dummy || true; }
+
+require_root() {
+    [[ $EUID -eq 0 ]] || { err "Run as root (sudo -i first)."; exit 1; }
+}
+
+today_epoch() { date -d "$(date +%F)" +%s; }
+date_to_epoch() { date -d "$1" +%s 2>/dev/null || echo 0; }
+
+vps_ip() {
+    local ip=""
+    ip="$(curl -fsSL --max-time 5 https://icanhazip.com 2>/dev/null | tr -d ' \r\n')"
+    [[ -z "$ip" ]] && ip="$(curl -fsSL --max-time 5 https://ipwho.is/ 2>/dev/null | grep -o '"ip":"[^"]*"' | cut -d'"' -f4)"
+    echo "$ip"
+}
+
+# ============================================================================
+#  LICENSE
+# ============================================================================
+# fetch_db <outfile> — returns 0 on success with a non-empty file
+fetch_db() {
+    local out="$1"
+    curl -fsSL --max-time 10 "$DB_URL" -o "$out" 2>/dev/null || return 1
+    [[ -s "$out" ]] || return 1
+    return 0
+}
+
+# lookup_key <key> <dbfile> — prints "EXPIRY|ALLOWED_IP" or nothing
+lookup_key() {
+    local key="$1" db="$2"
+    awk -F'|' -v k="$key" '$1 == k && $1 != "" && $1 !~ /^#/ { print $2"|"$3; exit }' "$db"
+}
+
+# verify_key <key> <dbfile> — 0 = valid, prints reason on failure
+# Checks: key exists, not expired, IP is ANY or this VPS IP.
+verify_key() {
+    local key="$1" db="$2" rec expiry allowed ip now exp_epoch
+    rec="$(lookup_key "$key" "$db")"
+    [[ -n "$rec" ]] || { err "Invalid Serial Key! Contact $TELEGRAM."; return 1; }
+    expiry="${rec%%|*}"; allowed="${rec##*|}"
+    exp_epoch="$(date_to_epoch "$expiry")"
+    now="$(today_epoch)"
+    [[ "$exp_epoch" -gt 0 ]] || { err "License database: bad expiry date for this key."; return 1; }
+    if [[ "$exp_epoch" -lt "$now" ]]; then
+        err "YOUR LICENSE EXPIRED ON: $expiry"
+        return 1
+    fi
+    if [[ "$allowed" != "ANY" && -n "$allowed" ]]; then
+        ip="$(vps_ip)"
+        if [[ "$ip" != "$allowed" ]]; then
+            err "This key is locked to IP $allowed (this VPS: ${ip:-unknown})."
+            return 1
+        fi
+    fi
+    echo "$expiry"
+    return 0
+}
+
+save_license() {
+    local key="$1" expiry="$2"
+    mkdir -p "$CONFIG_DIR"
+    printf '%s\n' "$key" > "$KEY_FILE"
+    printf '%s|%s\n' "$key" "$expiry" > "$LICENSE_CACHE"
+    chmod 600 "$KEY_FILE" "$LICENSE_CACHE" 2>/dev/null || true
+}
+
+activate_license() {
+    local key="" tmp="" expiry="" tries=0
+    tmp="$(mktemp)" || { err "Cannot create temp file."; return 1; }
+    trap 'rm -f "$tmp"' RETURN
+    echo
+    echo -e "${C_BOLD}  MS MANAGER — ACTIVATION${C_RESET}"
+    echo -e "  ${C_DIM}License key ကို ထည့်ပါ။ Key ရဖို့: $TELEGRAM${C_RESET}"
+    echo
+    while [[ $tries -lt 3 ]]; do
+        read -r -p "  Serial Key: " key
+        key="$(echo "$key" | tr -d ' \r\n')"
+        [[ -n "$key" ]] || { warn "No Serial Key entered."; tries=$((tries+1)); continue; }
+        if ! fetch_db "$tmp"; then
+            err "License server is unreachable (cannot fetch database)."
+            err "Internet စစ်ပြီး ပြန်ကြိုးစားပါ။"
+            return 1
+        fi
+        if expiry="$(verify_key "$key" "$tmp")"; then
+            save_license "$key" "$expiry"
+            echo
+            ok "License Verified! Valid until: $expiry"
+            return 0
+        fi
+        tries=$((tries+1))
+    done
+    err "Too many failed attempts. Exiting."
+    return 1
+}
+
+# check_license — 0 = OK. Verifies against the remote DB every run so a
+# revoked key stops working. If the DB cannot be fetched, falls back to the
+# cached key+expiry (offline), but never past its expiry date.
+check_license() {
+    local key="" tmp="" expiry="" cached_key="" cached_exp=""
+    if [[ ! -f "$KEY_FILE" ]]; then
+        activate_license || exit 1
+        return 0
+    fi
+    key="$(head -n1 "$KEY_FILE" | tr -d ' \r\n')"
+    [[ -n "$key" ]] || { activate_license || exit 1; return 0; }
+    tmp="$(mktemp)" || { err "Cannot create temp file."; exit 1; }
+    trap 'rm -f "$tmp"' RETURN
+    if fetch_db "$tmp"; then
+        if expiry="$(verify_key "$key" "$tmp")"; then
+            # refresh cache with the live expiry (admin may have extended it)
+            save_license "$key" "$expiry"
+            return 0
+        fi
+        err "License revoked / expired. Contact $TELEGRAM."
+        rm -f "$KEY_FILE" "$LICENSE_CACHE"
+        exit 1
+    fi
+    # DB unreachable — offline fallback from cache
+    if [[ -f "$LICENSE_CACHE" ]]; then
+        cached_key="$(cut -d'|' -f1 "$LICENSE_CACHE" | tr -d ' \r\n')"
+        cached_exp="$(cut -d'|' -f2 "$LICENSE_CACHE" | tr -d ' \r\n')"
+        if [[ "$cached_key" == "$key" && -n "$cached_exp" ]] && [[ "$(date_to_epoch "$cached_exp")" -ge "$(today_epoch)" ]]; then
+            warn "License DB unreachable — using cached license (valid until $cached_exp)."
+            return 0
+        fi
+    fi
+    err "License server is unreachable and no valid cached license."
+    exit 1
+}
+
+license_info() {
+    local key="" exp=""
+    echo -e "${C_BOLD}--- License ---${C_RESET}"
+    if [[ -f "$KEY_FILE" ]]; then
+        key="$(head -n1 "$KEY_FILE")"
+        exp="$(cut -d'|' -f2 "$LICENSE_CACHE" 2>/dev/null)"
+        echo "Key    : $key"
+        echo "Expiry : ${exp:-(unknown — will re-check on next run)}"
+        echo "DB URL : $DB_URL"
+    else
+        echo "No license saved."
+    fi
+    echo "Support: $TELEGRAM"
+}
+
+change_key() {
+    rm -f "$KEY_FILE" "$LICENSE_CACHE"
+    activate_license
+}
+
+# ============================================================================
+#  SHARED HELPERS
+# ============================================================================
+ensure_dirs() {
+    mkdir -p "$CONFIG_DIR" "$DNSTT_DIR"
+    touch "$USERS_DB" 2>/dev/null || true
+}
+
+# db_get <username> — prints the users.db line or nothing
+db_get() { grep -E "^$1\\|" "$USERS_DB" 2>/dev/null | head -n1; }
+db_remove() {
+    local tmp
+    tmp="$(mktemp)" || return 1
+    grep -v -E "^$1\\|" "$USERS_DB" > "$tmp" 2>/dev/null || true
+    mv "$tmp" "$USERS_DB"
+}
+db_update() { # db_update <username> <expiry>
+    db_remove "$1"
+    local created
+    created="$(date +%F)"
+    echo "$1|$2|$created" >> "$USERS_DB"
+}
+
+days_left() { # days_left <YYYY-MM-DD> — may be negative
+    local exp now
+    exp="$(date_to_epoch "$1")"; now="$(today_epoch)"
+    echo $(( (exp - now) / 86400 ))
+}
+
+# select_user <prompt> — prints chosen username to STDOUT only.
+# The numbered list goes to STDERR, so $(select_user ...) captures just the name.
+select_user() {
+    local prompt="$1" i=0 line user choice count
+    mapfile -t _ms_users < <(cut -d'|' -f1 "$USERS_DB" 2>/dev/null | grep -v '^$')
+    count="${#_ms_users[@]}"
+    [[ "$count" -gt 0 ]] || { warn "No users found in database."; return 1; }
+    echo >&2
+    i=0
+    for user in "${_ms_users[@]}"; do
+        i=$((i+1))
+        line="$(db_get "$user")"
+        printf "  [%d] %s  (exp %s)\n" "$i" "$user" "$(echo "$line" | cut -d'|' -f2)" >&2
+    done
+    echo "  [0] Cancel" >&2
+    read -r -p "$prompt (number): " choice
+    [[ "$choice" =~ ^[0-9]+$ ]] || { err "Invalid number."; return 1; }
+    [[ "$choice" -eq 0 ]] && return 1
+    [[ "$choice" -ge 1 && "$choice" -le "$count" ]] || { err "Out of range."; return 1; }
+    echo "${_ms_users[$((choice-1))]}"
+    return 0
+}
+
+# ============================================================================
+#  SSH USER MANAGEMENT
+#  users.db format: username|expiry_date|created_date
+#  System account: no home (-M), no shell (/usr/sbin/nologin) — tunnel only.
+# ============================================================================
+ssh_create_user() {
+    local user="" pass="" pass2="" days="" expiry=""
+    echo -e "${C_BOLD}--- Create SSH User ---${C_RESET}"
+    read -r -p "Username (a-z, 3-32 chars): " user
+    user="$(echo "$user" | tr -d ' \r\n')"
+    [[ "$user" =~ ^[a-z_][a-z0-9_-]{2,31}$ ]] || { err "Bad username. Use lowercase letters/numbers, start with a letter."; return 1; }
+    if id "$user" >/dev/null 2>&1; then err "User '$user' already exists on the system."; return 1; fi
+    if [[ -n "$(db_get "$user")" ]]; then err "User '$user' is already in the database."; return 1; fi
+    read -r -s -p "Password (Enter = random): " pass; echo
+    if [[ -z "$pass" ]]; then
+        pass="$(tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 10)"
+        info "Random password generated."
+    else
+        read -r -s -p "Password again: " pass2; echo
+        [[ "$pass" == "$pass2" ]] || { err "Passwords do not match."; return 1; }
+    fi
+    read -r -p "Days valid [30]: " days
+    days="${days:-30}"
+    [[ "$days" =~ ^[0-9]+$ ]] && [[ "$days" -ge 1 && "$days" -le 365 ]] || { err "Days must be 1-365."; return 1; }
+    expiry="$(date -d "+$days days" +%F)"
+    useradd -M -s /usr/sbin/nologin "$user" || { err "useradd failed."; return 1; }
+    echo "$user:$pass" | chpasswd || { err "Setting password failed."; userdel "$user" 2>/dev/null; return 1; }
+    chage -E "$expiry" "$user" || warn "chage failed — expiry may not be enforced."
+    db_update "$user" "$expiry"
+    echo
+    echo -e "${C_GREEN}  SSH account created${C_RESET}"
+    echo "  Server  : $(vps_ip) : 22"
+    echo "  Username: $user"
+    echo "  Password: $pass"
+    echo "  Expiry  : $expiry ($days days)"
+    echo
+    warn "Password ကို တစ်ခါတည်း မှတ်ထားပါ — script မှာ password သိမ်းမထားဘူး။"
+}
+
+ssh_list_users() {
+    local count=0 line user exp created left status
+    echo -e "${C_BOLD}--- SSH Users ---${C_RESET}"
+    printf "  %-16s %-12s %-8s %s\n" "USERNAME" "EXPIRY" "DAYS" "STATUS"
+    while IFS='|' read -r user exp created; do
+        [[ -z "$user" || "$user" == \#* ]] && continue
+        count=$((count+1))
+        left="$(days_left "$exp")"
+        if ! id "$user" >/dev/null 2>&1; then status="NOT ON SYSTEM";
+        elif passwd -S "$user" 2>/dev/null | grep -q " L "; then status="LOCKED";
+        elif [[ "$left" -lt 0 ]]; then status="EXPIRED";
+        else status="ACTIVE"; fi
+        printf "  %-16s %-12s %-8s %s\n" "$user" "$exp" "$left" "$status"
+    done < "$USERS_DB"
+    [[ "$count" -eq 0 ]] && echo "  (no users yet)"
+    echo "  Total: $count"
+}
+
+ssh_delete_user() {
+    local user="" ans=""
+    echo -e "${C_BOLD}--- Delete SSH User ---${C_RESET}"
+    user="$(select_user "Delete which user")" || return 0
+    user="$(echo "$user" | tr -d ' \r\n')"
+    [[ -n "$user" ]] || return 0
+    read -r -p "Delete '$user' permanently? (y/N): " ans
+    [[ "$ans" == "y" || "$ans" == "Y" ]] || { info "Cancelled."; return 0; }
+    pkill -u "$user" 2>/dev/null || true
+    userdel -f "$user" 2>/dev/null || warn "userdel reported a problem (user may already be gone)."
+    db_remove "$user"
+    ok "User '$user' deleted."
+}
+
+ssh_renew_user() {
+    local user="" days="" old_exp="" new_base="" new_exp=""
+    echo -e "${C_BOLD}--- Renew SSH User ---${C_RESET}"
+    user="$(select_user "Renew which user")" || return 0
+    user="$(echo "$user" | tr -d ' \r\n')"
+    [[ -n "$user" ]] || return 0
+    old_exp="$(db_get "$user" | cut -d'|' -f2)"
+    read -r -p "Add how many days? [30]: " days
+    days="${days:-30}"
+    [[ "$days" =~ ^[0-9]+$ ]] && [[ "$days" -ge 1 && "$days" -le 365 ]] || { err "Days must be 1-365."; return 1; }
+    # extend from max(today, old expiry) so an expired user restarts from today
+    if [[ "$(date_to_epoch "$old_exp")" -gt "$(today_epoch)" ]]; then new_base="$old_exp"; else new_base="$(date +%F)"; fi
+    new_exp="$(date -d "$new_base +$days days" +%F)"
+    if id "$user" >/dev/null 2>&1; then
+        chage -E "$new_exp" "$user" || warn "chage failed."
+    else
+        warn "User not on system — only database updated."
+    fi
+    db_update "$user" "$new_exp"
+    ok "User '$user' renewed until $new_exp."
+}
+
+ssh_lock_unlock() {
+    local user="" action="" ans=""
+    echo -e "${C_BOLD}--- Lock / Unlock SSH User ---${C_RESET}"
+    echo "  [1] Lock    (login ပိတ်မယ်)"
+    echo "  [2] Unlock  (ပြန်ဖွင့်မယ်)"
+    echo "  [0] Back"
+    read -r -p "Choose: " action
+    case "$action" in
+        1|2) ;;
+        0) return 0 ;;
+        *) err "Invalid option."; return 1 ;;
+    esac
+    user="$(select_user "Which user")" || return 0
+    user="$(echo "$user" | tr -d ' \r\n')"
+    [[ -n "$user" ]] || return 0
+    if [[ "$action" == "1" ]]; then
+        usermod -L "$user" 2>/dev/null && ok "User '$user' locked." || err "Lock failed."
+    else
+        usermod -U "$user" 2>/dev/null && ok "User '$user' unlocked." || err "Unlock failed."
+    fi
+}
+
+ssh_cleanup_expired() {
+    local line user exp left removed=0
+    echo -e "${C_BOLD}--- Cleanup Expired Users ---${C_RESET}"
+    while IFS='|' read -r user exp _created; do
+        [[ -z "$user" || "$user" == \#* ]] && continue
+        left="$(days_left "$exp")"
+        if [[ "$left" -lt 0 ]]; then
+            pkill -u "$user" 2>/dev/null || true
+            userdel -f "$user" 2>/dev/null || true
+            db_remove "$user"
+            echo "  removed: $user (expired $exp)"
+            removed=$((removed+1))
+        fi
+    done < "$USERS_DB"
+    ok "Cleanup done — $removed expired user(s) removed."
+}
+
+ssh_menu() {
+    local c=""
+    while true; do
+        echo
+        echo -e "${C_BOLD}=== SSH User Management ===${C_RESET}"
+        echo "  [1] Create User"
+        echo "  [2] List Users"
+        echo "  [3] Delete User"
+        echo "  [4] Renew User"
+        echo "  [5] Lock / Unlock User"
+        echo "  [6] Cleanup Expired Users"
+        echo "  [0] Back"
+        read -r -p "Choose: " c
+        case "$c" in
+            1) ssh_create_user; press_enter ;;
+            2) ssh_list_users; press_enter ;;
+            3) ssh_delete_user; press_enter ;;
+            4) ssh_renew_user; press_enter ;;
+            5) ssh_lock_unlock; press_enter ;;
+            6) ssh_cleanup_expired; press_enter ;;
+            0) return 0 ;;
+            *) err "Invalid option." ;;
+        esac
+    done
+}
+
+# ============================================================================
+#  SlowDNS (DNSTT)
+#  Upstream: dnstt by David Fifield (bamsoftware.com/git/dnstt.git).
+#  Binary: cbeuw/dnstt release v20220206 (dnstt-server-linux-amd64/arm64).
+#  If the binary download fails, builds from source with Go.
+#  Server command: dnstt-server -udp :53 -privkey-file server.key <NS> 127.0.0.1:22
+#  The <NS> domain must have an NS record pointing at this VPS IP.
+# ============================================================================
+dnstt_arch() {
+    case "$(uname -m)" in
+        x86_64|amd64) echo "amd64" ;;
+        aarch64|arm64) echo "arm64" ;;
+        *) echo "" ;;
+    esac
+}
+
+dnstt_free_port53() {
+    # systemd-resolved often holds UDP 53. Turn off its stub listener.
+    if ss -ulnp 2>/dev/null | grep -q ":53 "; then
+        warn "Something is already listening on UDP 53."
+        if systemctl is-active --quiet systemd-resolved 2>/dev/null; then
+            info "systemd-resolved ကို ပြင်နေတယ် (DNSStubListener=no)..."
+            mkdir -p /etc/systemd/resolved.conf.d
+            printf '[Resolve]\nDNSStubListener=no\n' > /etc/systemd/resolved.conf.d/msmanager.conf
+            ln -sf /run/systemd/resolve/resolv.conf /etc/resolv.conf 2>/dev/null || true
+            systemctl restart systemd-resolved 2>/dev/null || true
+            sleep 1
+        fi
+        if ss -ulnp 2>/dev/null | grep -q ":53 "; then
+            err "UDP 53 is still busy. Check: ss -ulnp | grep ':53'"
+            return 1
+        fi
+    fi
+    return 0
+}
+
+dnstt_install() {
+    local arch="" ns="" bin=""
+    echo -e "${C_BOLD}--- Install SlowDNS (DNSTT) ---${C_RESET}"
+    if [[ -f /usr/local/bin/dnstt-server && -f "$DNSTT_INFO" ]]; then
+        warn "SlowDNS is already installed. Use Status / Uninstall first to reinstall."
+        dnstt_status
+        return 0
+    fi
+    arch="$(dnstt_arch)"
+    [[ -n "$arch" ]] || { err "Unsupported architecture: $(uname -m) (amd64/arm64 only)."; return 1; }
+    read -r -p "Nameserver domain (e.g. ns.trenzych.online): " ns
+    ns="$(echo "$ns" | tr -d ' \r\n')"
+    [[ -n "$ns" ]] || { err "Nameserver domain is required."; return 1; }
+    info "Installing dependencies (curl, git)..."
+    apt-get update -qq >/dev/null 2>&1 || warn "apt update had errors — continuing anyway."
+    apt-get install -y -qq curl git >/dev/null 2>&1 || warn "Could not install curl/git — continuing anyway."
+    dnstt_free_port53 || return 1
+    mkdir -p "$DNSTT_DIR"
+    bin="/usr/local/bin/dnstt-server"
+    info "Downloading dnstt-server ($arch)..."
+    if ! curl -fsSL -o "$bin" "https://github.com/cbeuw/dnstt/releases/download/v20220206/dnstt-server-linux-$arch"; then
+        warn "Binary download failed — building from source with Go..."
+        apt-get install -y -qq golang-go >/dev/null 2>&1 || { err "Go install failed. Install Go manually and retry."; return 1; }
+        rm -rf /tmp/dnstt-src
+        git clone -q https://www.bamsoftware.com/git/dnstt.git /tmp/dnstt-src || { err "git clone failed."; return 1; }
+        (cd /tmp/dnstt-src/dnstt-server && go build -o "$bin" .) || { err "go build failed."; return 1; }
+        rm -rf /tmp/dnstt-src
+    fi
+    chmod +x "$bin"
+    "$bin" -help >/dev/null 2>&1 || warn "dnstt-server binary check gave a warning — continuing."
+    info "Generating keypair..."
+    (cd "$DNSTT_DIR" && "$bin" -gen-key -privkey-file server.key -pubkey-file server.pub) || { err "Key generation failed."; return 1; }
+    chmod 600 "$DNSTT_DIR/server.key"
+    cat > /etc/systemd/system/dnstt.service <<EOF
+[Unit]
+Description=MS Manager SlowDNS (DNSTT)
+After=network.target
+[Service]
+Type=simple
+WorkingDirectory=$DNSTT_DIR
+ExecStart=$bin -udp :53 -privkey-file server.key $ns 127.0.0.1:22
+Restart=always
+RestartSec=5
+[Install]
+WantedBy=multi-user.target
+EOF
+    {
+        echo "nameserver=$ns"
+        echo "pubkey=$(cat "$DNSTT_DIR/server.pub" 2>/dev/null)"
+        echo "ssh_port=22"
+        echo "installed=$(date +%F)"
+    } > "$DNSTT_INFO"
+    systemctl daemon-reload
+    systemctl enable --now dnstt.service || { err "Failed to start dnstt.service — check: journalctl -u dnstt -n 50"; return 1; }
+    sleep 1
+    if systemctl is-active --quiet dnstt.service; then
+        ok "SlowDNS installed and running."
+    else
+        err "dnstt.service did not stay up. Check: journalctl -u dnstt -n 50"
+        return 1
+    fi
+    echo
+    echo -e "${C_GREEN}  SlowDNS info (MS VPN / MS Net မှာ ထည့်ရမယ့် တန်ဖိုး)${C_RESET}"
+    echo "  Nameserver : $ns"
+    echo "  Public key : $(cat "$DNSTT_DIR/server.pub" 2>/dev/null)"
+    echo "  SSH host   : $(vps_ip):22"
+    echo "  DNS IP     : $(vps_ip) (port 53)"
+    echo
+    warn "DNS မှာ NS record ထည့်ဖို့ မမေ့နဲ့ — $ns → $(vps_ip) ကို NS အနေနဲ့ ညွှန်ထားရမယ်။"
+}
+
+dnstt_status() {
+    echo -e "${C_BOLD}--- SlowDNS Status ---${C_RESET}"
+    if [[ -f "$DNSTT_INFO" ]]; then
+        grep -E '^(nameserver|pubkey|installed)=' "$DNSTT_INFO" || true
+    else
+        echo "SlowDNS is not installed (no info file)."
+    fi
+    if systemctl is-active --quiet dnstt.service 2>/dev/null; then
+        ok "dnstt.service: running"
+    else
+        echo "dnstt.service: not running"
+    fi
+    ss -ulnp 2>/dev/null | grep ":53 " | head -n 3 || true
+}
+
+dnstt_uninstall() {
+    local ans=""
+    echo -e "${C_BOLD}--- Uninstall SlowDNS ---${C_RESET}"
+    read -r -p "Remove SlowDNS + keys? (y/N): " ans
+    [[ "$ans" == "y" || "$ans" == "Y" ]] || { info "Cancelled."; return 0; }
+    systemctl disable --now dnstt.service 2>/dev/null || true
+    rm -f /etc/systemd/system/dnstt.service
+    systemctl daemon-reload 2>/dev/null || true
+    rm -rf "$DNSTT_DIR"
+    ok "SlowDNS uninstalled. (Old public key is now useless — users must use the new key after reinstall.)"
+}
+
+dnstt_menu() {
+    local c=""
+    while true; do
+        echo
+        echo -e "${C_BOLD}=== SlowDNS (DNSTT) ===${C_RESET}"
+        echo "  [1] Install SlowDNS"
+        echo "  [2] Status / Show Public Key"
+        echo "  [3] Restart SlowDNS"
+        echo "  [4] Uninstall SlowDNS"
+        echo "  [0] Back"
+        read -r -p "Choose: " c
+        case "$c" in
+            1) dnstt_install; press_enter ;;
+            2) dnstt_status; press_enter ;;
+            3) systemctl restart dnstt.service 2>/dev/null && ok "dnstt restarted." || err "Restart failed."; press_enter ;;
+            4) dnstt_uninstall; press_enter ;;
+            0) return 0 ;;
+            *) err "Invalid option." ;;
+        esac
+    done
+}
+
+# ============================================================================
+#  V2Ray / 3X-UI PANEL
+#  Installers are the official upstream scripts — MS Manager only launches
+#  them and shows the panel status afterwards.
+# ============================================================================
+xui_install_3xui() {
+    echo -e "${C_BOLD}--- Install 3X-UI ---${C_RESET}"
+    info "Running the official 3X-UI installer (MHSanaei/3x-ui)..."
+    bash <(curl -Ls https://raw.githubusercontent.com/MHSanaei/3x-ui/master/install.sh)
+    echo
+    info "Panel info: run '3x-ui' in the terminal to see port / login, or check below."
+    xui_status
+}
+
+xui_install_xui() {
+    echo -e "${C_BOLD}--- Install X-UI (legacy) ---${C_RESET}"
+    info "Running the official X-UI installer (alireza0/x-ui)..."
+    bash <(curl -Ls https://raw.githubusercontent.com/alireza0/x-ui/master/install.sh)
+    echo
+    xui_status
+}
+
+xui_status() {
+    echo -e "${C_BOLD}--- Panel Status ---${C_RESET}"
+    if systemctl list-unit-files 2>/dev/null | grep -q "^x-ui.service"; then
+        systemctl is-active --quiet x-ui.service && ok "x-ui.service: running" || echo "x-ui.service: not running"
+        systemctl status x-ui.service --no-pager -l 2>/dev/null | head -n 12 || true
+    else
+        echo "x-ui is not installed."
+    fi
+    echo "Listening ports (x-ui usually 2053):"
+    ss -tlnp 2>/dev/null | grep -E ':(2053|54321|2096)\b' | head -n 5 || echo "  (panel port not listening)"
+    echo "Tip: type '3x-ui' (or 'x-ui') in the terminal for the panel menu."
+}
+
+xui_menu() {
+    local c=""
+    while true; do
+        echo
+        echo -e "${C_BOLD}=== V2Ray / Panel ===${C_RESET}"
+        echo "  [1] Install 3X-UI (recommended)"
+        echo "  [2] Install X-UI (legacy)"
+        echo "  [3] Panel Status"
+        echo "  [0] Back"
+        read -r -p "Choose: " c
+        case "$c" in
+            1) xui_install_3xui; press_enter ;;
+            2) xui_install_xui; press_enter ;;
+            3) xui_status; press_enter ;;
+            0) return 0 ;;
+            *) err "Invalid option." ;;
+        esac
+    done
+}
+
+# ============================================================================
+#  SYSTEM / BACKUP
+# ============================================================================
+show_system() {
+    local os="" ip="" users=0
+    os="$(grep -E '^PRETTY_NAME=' /etc/os-release 2>/dev/null | cut -d'"' -f2)"
+    ip="$(vps_ip)"
+    users="$(grep -c -v '^$' "$USERS_DB" 2>/dev/null || echo 0)"
+    echo -e "${C_BOLD}--- System ---${C_RESET}"
+    echo "OS       : ${os:-unknown}"
+    echo "VPS IP   : ${ip:-unknown}"
+    echo "Uptime   : $(uptime -p 2>/dev/null || uptime)"
+    echo "SSH users: $users (in database)"
+    echo "SlowDNS  : $(systemctl is-active dnstt.service 2>/dev/null || echo "not installed")"
+    echo "x-ui     : $(systemctl is-active x-ui.service 2>/dev/null || echo "not installed")"
+}
+
+backup_users() {
+    local file=""
+    file="/root/msmanager-backup-$(date +%Y%m%d-%H%M).tar.gz"
+    tar -czf "$file" -C /etc msmanager 2>/dev/null || { err "Backup failed."; return 1; }
+    ok "Backup saved: $file"
+    echo "  (users.db + license cache + SlowDNS keys inside — keep it safe, do not share.)"
+}
+
+# ============================================================================
+#  BANNER + MAIN MENU
+# ============================================================================
+show_banner() {
+    clear
+    echo -e "${C_GOLD}${C_BOLD}"
+    echo "  __  __ ____    __  __"
+    echo " |  \/  / ___|  |  \/  | __ _ _ __   __ _  __ _  ___ _ __"
+    echo " | |\/| \___ \  | |\/| |/ _\` | '_ \ / _\` |/ _\` |/ _ \ '__|"
+    echo " | |  | |___) | | |  | | (_| | | | | (_| | (_| |  __/ |"
+    echo " |_|  |_|____/  |_|  |_|\__,_|_| |_|\__,_|\__, |\___|_|"
+    echo "                                         |___/"
+    echo -e "${C_RESET}"
+    echo -e "  ${C_BOLD}MS Manager v$VERSION${C_RESET}  ${C_DIM}— SSH • SlowDNS • V2Ray/3X-UI${C_RESET}"
+    echo -e "  VPS: ${C_CYAN}$(vps_ip)${C_RESET}   Support: ${C_CYAN}$TELEGRAM${C_RESET}"
+    echo -e "  ${C_DIM}──────────────────────────────────────────────${C_RESET}"
+}
+
+main_menu() {
+    local c=""
+    while true; do
+        show_banner
+        echo "  [1] SSH User Management"
+        echo "  [2] SlowDNS (DNSTT)"
+        echo "  [3] V2Ray / 3X-UI Panel"
+        echo "  [4] System Info"
+        echo "  [5] Backup Users + Settings"
+        echo "  [6] License Info"
+        echo "  [7] Change License Key"
+        echo "  [0] Exit"
+        echo
+        read -r -p "Choose: " c
+        case "$c" in
+            1) ssh_menu ;;
+            2) dnstt_menu ;;
+            3) xui_menu ;;
+            4) show_system; press_enter ;;
+            5) backup_users; press_enter ;;
+            6) license_info; press_enter ;;
+            7) change_key; press_enter ;;
+            0) echo "Bye."; exit 0 ;;
+            *) err "Invalid option."; sleep 1 ;;
+        esac
+    done
+}
+
+# ============================================================================
+#  ENTRY
+# ============================================================================
+case "${1:-}" in
+    --version|-v) echo "MS Manager v$VERSION"; exit 0 ;;
+    --help|-h)
+        echo "MS Manager v$VERSION — usage: menu | msmanager [--version|--help|--install-setup]"
+        exit 0 ;;
+    --install-setup)
+        require_root
+        ensure_dirs
+        info "Initializing MS Manager setup..."
+        check_license
+        ok "MS Manager ready. Run: menu"
+        exit 0 ;;
+    "")
+        require_root
+        ensure_dirs
+        check_license
+        main_menu
+        ;;
+    *)
+        err "Unknown option: $1 (try --help)"
+        exit 1 ;;
+esac
