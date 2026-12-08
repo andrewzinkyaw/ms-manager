@@ -18,7 +18,7 @@
 # ============================================================================
 set -u
 
-VERSION="1.2.0"
+VERSION="1.3.0"
 REPO="${MS_MANAGER_REPO:-andrewzinkyaw/ms-manager}"
 BRANCH="${MS_MANAGER_BRANCH:-main}"
 DB_URL="${MS_MANAGER_DB_URL:-https://raw.githubusercontent.com/$REPO/$BRANCH/database.txt}"
@@ -118,6 +118,7 @@ activate_license() {
         read -r -p "  Serial Key: " key
         key="$(echo "$key" | tr -d ' \r\n')"
         [[ -n "$key" ]] || { warn "No Serial Key entered."; tries=$((tries+1)); continue; }
+        echo "  Key entered: $key"
         if ! fetch_db "$tmp"; then
             err "License server is unreachable (cannot fetch database)."
             err "Internet စစ်ပြီး ပြန်ကြိုးစားပါ။"
@@ -154,7 +155,7 @@ check_license() {
             save_license "$key" "$expiry"
             return 0
         fi
-        err "License revoked / expired. Contact $TELEGRAM."
+        err "Saved key '$key' is not in the database — it was typed wrong or revoked. Contact $TELEGRAM."
         rm -f "$KEY_FILE" "$LICENSE_CACHE"
         exit 1
     fi
@@ -582,82 +583,192 @@ ssh_cleanup_expired() {
 }
 
 # ============================================================================
-#  SSH BANNER
-#  Static banner file shown by sshd before login (Banner directive), plus a
-#  dynamic MOTD shown on interactive login with the user's expiry/quota.
+#  SSH BANNER — 3 modes: default / custom / none
+#  default: dynamic per-user ACCOUNT STATUS banner (HTML colours, like
+#    Channel404) shown at login through PAM (pam_exec stdout). Values come
+#    from users.db + iptables counters + live sessions.
+#  custom:  a static banner the admin pastes (sshd Banner directive).
+#  none:    no banner at all.
+#  Mode is stored in /etc/msmanager/banner_mode.
 # ============================================================================
-banner_enable() {
-    echo -e "${C_BOLD}--- Enable SSH Banner ---${C_RESET}"
+BANNER_MODE_FILE="$CONFIG_DIR/banner_mode"
+BANNER_CUSTOM_FILE="$CONFIG_DIR/banner-custom.txt"
+BANNER_SCRIPT="/usr/local/bin/msmanager-banner.sh"
+PAM_SSHD="/etc/pam.d/sshd"
+
+banner_mode() {
+    [[ -f "$BANNER_MODE_FILE" ]] && cat "$BANNER_MODE_FILE" || echo "none"
+}
+
+ensure_sshd() {
     if ! command -v sshd >/dev/null 2>&1; then
         info "Installing openssh-server..."
         apt-get update -qq >/dev/null 2>&1 || true
         apt-get install -y -qq openssh-server >/dev/null 2>&1 || { err "Could not install openssh-server."; return 1; }
     fi
     mkdir -p /etc/ssh/sshd_config.d "$CONFIG_DIR"
-    if [[ ! -f "$CONFIG_DIR/banner.txt" ]]; then
-        cat > "$CONFIG_DIR/banner.txt" <<'BANNER_EOF'
-==================================================
-  MS Manager — VPN Service
-  Support: t.me/andrew_ms_7
-  Unauthorized access is prohibited.
-==================================================
-BANNER_EOF
-    fi
-    printf 'Banner /etc/msmanager/banner.txt\n' > /etc/ssh/sshd_config.d/msmanager.conf
     if [[ -f /etc/ssh/sshd_config ]] && ! grep -q "^Include /etc/ssh/sshd_config.d" /etc/ssh/sshd_config; then
         printf 'Include /etc/ssh/sshd_config.d/*.conf\n' | cat - /etc/ssh/sshd_config > /tmp/msm-sshd_config && mv /tmp/msm-sshd_config /etc/ssh/sshd_config
     fi
-    # dynamic MOTD for interactive logins (expiry / quota / sessions of $USER)
-    cat > /etc/update-motd.d/99-msmanager <<'MOTD_EOF'
-#!/bin/sh
-# MS Manager — dynamic login info (runs on interactive SSH login)
+    return 0
+}
+
+restart_sshd() {
+    sshd -t 2>/dev/null || { err "sshd config check failed (sshd -t). Banner NOT changed."; return 1; }
+    systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null || service ssh restart 2>/dev/null || warn "Could not restart sshd — restart it manually."
+    return 0
+}
+
+# ensure_banner_script — writes the standalone per-user banner printer.
+# Run by PAM (PAM_USER set) and by the Preview menu (PAM_USER=<user>).
+ensure_banner_script() {
+    cat > "$BANNER_SCRIPT" <<'BANNER_SCRIPT_EOF'
+#!/bin/bash
+# MS Manager — dynamic account-status banner (run by PAM at SSH login).
+# Prints HTML-coloured ACCOUNT STATUS for $PAM_USER, like Channel404.
 USER_DB="/etc/msmanager/users.db"
-[ -f "$USER_DB" ] || exit 0
 U="${PAM_USER:-$USER}"
 [ -z "$U" ] && U="$(logname 2>/dev/null)"
 [ -z "$U" ] && exit 0
-line=$(grep -E "^${U}\|" "$USER_DB" 2>/dev/null | head -n1)
+[ -f "$USER_DB" ] || exit 0
+line="$(grep -E "^${U}\|" "$USER_DB" 2>/dev/null | head -n1)"
 [ -n "$line" ] || exit 0
-exp=$(echo "$line" | cut -d'|' -f2)
-quota=$(echo "$line" | cut -d'|' -f5)
-echo "----------------------------------------"
-echo "  MS Manager — Welcome, $U"
-echo "  Expiry : $exp"
-if [ "$quota" = "0" ] || [ -z "$quota" ]; then echo "  Quota  : unlimited"; else echo "  Quota  : ${quota} GB"; fi
-echo "----------------------------------------"
-MOTD_EOF
-    chmod +x /etc/update-motd.d/99-msmanager 2>/dev/null || true
-    sshd -t 2>/dev/null || { err "sshd config check failed — banner NOT enabled. Check: sshd -t"; return 1; }
-    systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null || service ssh restart 2>/dev/null || warn "Could not restart sshd — restart it manually for the banner to appear."
-    ok "SSH banner enabled."
-    echo "Edit the text with: SSH Banner menu → Edit Banner Text"
+exp="$(echo "$line" | cut -d'|' -f2)"
+limit="$(echo "$line" | cut -d'|' -f4)"
+quota="$(echo "$line" | cut -d'|' -f5)"
+limit="${limit:-0}"; quota="${quota:-0}"
+# expiry remaining as "(5d 19h)" — to the end of the expiry day
+now="$(date +%s)"
+exp_end="$(date -d "$exp 23:59:59" +%s 2>/dev/null || echo 0)"
+if [ "$exp_end" -gt "$now" ]; then
+    diff=$((exp_end - now)); d=$((diff / 86400)); h=$(((diff % 86400) / 3600))
+    remain=" (${d}d ${h}h)"
+else
+    remain=" (expired)"
+fi
+# bandwidth used (iptables OUTPUT counter, bytes -> GB)
+used=0
+if command -v iptables >/dev/null 2>&1; then
+    used="$(iptables -L OUTPUT -v -n -x 2>/dev/null | awk -v tag="msm-$U" '$0 ~ tag { print $2; exit }')"
+    case "$used" in ''|*[!0-9]*) used=0 ;; esac
+fi
+used_gb="$(awk -v b="$used" 'BEGIN { printf "%.2f", b / 1073741824 }')"
+if [ "$quota" = "0" ]; then
+    bw="$used_gb GB used | unlimited"
+else
+    left="$(awk -v q="$quota" -v u="$used_gb" 'BEGIN { l = q - u; if (l < 0) l = 0; printf "%.2f", l }')"
+    bw="$used_gb/$quota GB used | $left GB left"
+fi
+# sessions current/limit
+sess=0
+if command -v pgrep >/dev/null 2>&1; then
+    sess="$(pgrep -fc "sshd: $U@" 2>/dev/null | tr -d ' \n\r')"
+    case "$sess" in ''|*[!0-9]*) sess=0 ;; esac
+fi
+if [ "$limit" = "0" ]; then lim="∞"; else lim="$limit"; fi
+printf '<br><font color="yellow"><b>    ✨ ACCOUNT STATUS ✨    </b></font><br><br>\n'
+printf '<font color="white">👤 <b>Username   :</b> %s</font><br>\n' "$U"
+printf '<font color="white">📅 <b>Expiration :</b> %s%s</font><br>\n' "$exp" "$remain"
+printf '<font color="white">📊 <b>Bandwidth  :</b> %s</font><br>\n' "$bw"
+printf '<font color="white">🔌 <b>Sessions   :</b> %s/%s</font><br><br>\n' "$sess" "$lim"
+BANNER_SCRIPT_EOF
+    chmod +x "$BANNER_SCRIPT"
 }
 
-banner_disable() {
-    rm -f /etc/ssh/sshd_config.d/msmanager.conf /etc/update-motd.d/99-msmanager
-    systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null || service ssh restart 2>/dev/null || true
-    ok "SSH banner disabled."
+banner_set_mode() { # banner_set_mode <default|custom|none>
+    local mode="$1"
+    ensure_sshd || return 1
+    ensure_banner_script
+    # clear both mechanisms first, then enable the chosen one
+    sed -i '/msmanager-banner.sh/d' "$PAM_SSHD" 2>/dev/null || true
+    rm -f /etc/ssh/sshd_config.d/msmanager.conf
+    case "$mode" in
+        default)
+            # dynamic banner through PAM, before the password check
+            if ! grep -q "msmanager-banner.sh" "$PAM_SSHD" 2>/dev/null; then
+                if grep -q "common-auth" "$PAM_SSHD" 2>/dev/null; then
+                    sed -i '\|common-auth|i auth optional pam_exec.so stdout /usr/local/bin/msmanager-banner.sh' "$PAM_SSHD"
+                else
+                    printf 'auth optional pam_exec.so stdout /usr/local/bin/msmanager-banner.sh\n' >> "$PAM_SSHD"
+                fi
+            fi
+            ;;
+        custom)
+            if [[ ! -s "$BANNER_CUSTOM_FILE" ]]; then
+                err "No custom banner text yet — use Set/Edit Custom Banner first."
+                return 1
+            fi
+            printf 'Banner %s\n' "$BANNER_CUSTOM_FILE" > /etc/ssh/sshd_config.d/msmanager.conf
+            ;;
+        none)
+            ;;
+        *) err "Unknown banner mode: $mode"; return 1 ;;
+    esac
+    echo "$mode" > "$BANNER_MODE_FILE"
+    restart_sshd || return 1
+    ok "Banner mode: $mode."
+}
+
+banner_set_custom() {
+    local line tmp _ans
+    echo -e "${C_BOLD}--- Set/Edit Custom Banner ---${C_RESET}"
+    echo "Paste your banner text, then type a single . on its own line to finish."
+    echo "Current text (if any):"
+    [[ -s "$BANNER_CUSTOM_FILE" ]] && cat "$BANNER_CUSTOM_FILE" || echo "(none yet)"
+    echo "--- paste below ---"
+    tmp="$(mktemp)" || return 1
+    while IFS= read -r line; do
+        [[ "$line" == "." ]] && break
+        printf '%s\n' "$line" >> "$tmp"
+    done
+    if [[ -s "$tmp" ]]; then
+        mkdir -p "$CONFIG_DIR"
+        mv "$tmp" "$BANNER_CUSTOM_FILE"
+        ok "Custom banner saved ($(wc -l < "$BANNER_CUSTOM_FILE" | tr -d ' ') lines)."
+        read -r -p "Use it now (switch mode to custom)? (Y/n): " _ans
+        [[ "$_ans" == "n" || "$_ans" == "N" ]] || banner_set_mode custom
+    else
+        rm -f "$tmp"
+        info "Empty — nothing saved."
+    fi
+}
+
+banner_preview() {
+    local user=""
+    echo -e "${C_BOLD}--- Preview Default Banner (per user) ---${C_RESET}"
+    user="$(select_user "Preview for which user")" || return 0
+    user="$(echo "$user" | tr -d ' \r\n')"
+    [[ -n "$user" ]] || return 0
+    ensure_banner_script
+    echo "--- Banner Preview for '$user' ---"
+    PAM_USER="$user" "$BANNER_SCRIPT"
+    echo "--- end preview ---"
+    info "This is the raw text the SSH client renders (HTTP Injector shows it coloured)."
 }
 
 banner_menu() {
-    local c="" ed=""
+    local c="" mode=""
     while true; do
+        mode="$(banner_mode)"
         echo
         echo -e "${C_BOLD}=== SSH Banner ===${C_RESET}"
-        if [[ -f /etc/ssh/sshd_config.d/msmanager.conf ]]; then echo "  Status: ENABLED"; else echo "  Status: disabled"; fi
-        echo "  [1] Enable Banner"
-        echo "  [2] Show Banner Text"
-        echo "  [3] Edit Banner Text"
-        echo "  [4] Disable Banner"
+        echo "  Current mode: $mode"
+        echo "    default = Account Status (username, expiration, bandwidth, sessions)"
+        echo "    custom  = your pasted banner text"
+        echo "    none    = no banner"
+        echo "  [1] Default Banner (Account Status)"
+        echo "  [2] Custom Banner — Set/Edit (paste text)"
+        echo "  [3] No Banner"
+        echo "  [4] Preview Default Banner (per user)"
+        echo "  [5] View Custom Banner"
         echo "  [0] Back"
         read -r -p "Choose: " c
         case "$c" in
-            1) banner_enable; press_enter ;;
-            2) [[ -f "$CONFIG_DIR/banner.txt" ]] && cat "$CONFIG_DIR/banner.txt" || echo "(no banner file yet — enable it first)"; press_enter ;;
-            3) ed="${EDITOR:-nano}"; "$ed" "$CONFIG_DIR/banner.txt" 2>/dev/null || { err "Editor not available ($ed)."; press_enter; continue; }
-               systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null || true
-               ok "Banner updated."; press_enter ;;
-            4) banner_disable; press_enter ;;
+            1) banner_set_mode default; press_enter ;;
+            2) banner_set_custom; press_enter ;;
+            3) banner_set_mode none; press_enter ;;
+            4) banner_preview; press_enter ;;
+            5) [[ -s "$BANNER_CUSTOM_FILE" ]] && cat "$BANNER_CUSTOM_FILE" || echo "(no custom banner saved yet)"; press_enter ;;
             0) return 0 ;;
             *) err "Invalid option." ;;
         esac
@@ -973,8 +1084,9 @@ uninstall_manager() {
     read -r -p "Really uninstall? (y/N): " ans
     [[ "$ans" == "y" || "$ans" == "Y" ]] || { info "Cancelled."; return 0; }
     (crontab -l 2>/dev/null | grep -v "msmanager-traffic.sh") | crontab - 2>/dev/null || true
-    rm -f /usr/local/bin/msmanager-traffic.sh /usr/local/bin/menu /usr/local/bin/msmanager
+    rm -f /usr/local/bin/msmanager-traffic.sh /usr/local/bin/menu /usr/local/bin/msmanager /usr/local/bin/msmanager-banner.sh
     rm -f /etc/ssh/sshd_config.d/msmanager.conf /etc/update-motd.d/99-msmanager
+    sed -i '/msmanager-banner.sh/d' /etc/pam.d/sshd 2>/dev/null || true
     systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null || true
     while IFS='|' read -r u _rest; do
         [[ -z "$u" || "$u" == \#* ]] && continue

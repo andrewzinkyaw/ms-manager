@@ -1,4 +1,4 @@
-# MS Manager v1.2.0
+# MS Manager v1.3.0
 
 VPS manager for SSH + SlowDNS (DNSTT) + V2Ray / 3X-UI — with a **license-key database you control yourself**.
 
@@ -37,6 +37,10 @@ MS-CUSTOMER-01|2026-06-30|45.1.2.3
 | 2. SlowDNS (DNSTT) | Install dnstt-server (binary, or builds from Go source if download fails), generates keypair, systemd service on UDP 53, prints nameserver + public key for MS VPN / MS Net. Status / Restart / Uninstall. |
 | 3. V2Ray / 3X-UI Panel | One-click install of 3X-UI (recommended) or legacy X-UI via their official installers. Panel status. |
 
+### v1.3 notes
+
+- **SSH banner — 3 modes (menu 16):** `default` = dynamic per-user ACCOUNT STATUS banner, shown at login through PAM (`pam_exec stdout`, before the password check) with HTML colours like Channel404 — Username, Expiration (with remaining `(Xd Yh)`), Bandwidth (used/limit GB + left, or `unlimited`), Sessions (current/limit). `custom` = banner text you paste (ends with a single `.` line), shown by sshd's `Banner` directive. `none` = no banner. Preview Default Banner shows the raw HTML for any user (HTTP Injector renders it coloured). Only one mode is active at a time; switching removes the other mechanism. Requires openssh-server (installed automatically if missing). `optional` in PAM, so login still works even if the banner script fails.
+
 ### v1.2 notes
 
 - **UI (Channel404-style):** big ASCII banner, license expiry line, live header (OS, uptime, memory %, online sessions, managed users, load 1m), flat grouped menu — USER MANAGEMENT / VPN & PROTOCOLS / SYSTEM SETTINGS / DANGER ZONE.
@@ -49,7 +53,6 @@ MS-CUSTOMER-01|2026-06-30|45.1.2.3
 - **Online users:** counts active `sshd:` sessions per user (`pgrep` + `who`). Shown in List as SESS/STATUS=ONLINE and in the Online Users menu.
 - **Connection limit:** per-user `maxlogins` in `/etc/security/limits.conf` (needs `UsePAM yes` in sshd — Ubuntu default). Default 1 at creation, 0 = unlimited. Removed automatically when the user is deleted.
 - **Traffic quota:** per-user GB. Enforced by `/usr/local/bin/msmanager-traffic.sh` every 5 min via cron, using iptables `owner` + `comment` counting rules on OUTPUT. When exceeded, the user is locked (`usermod -L`) and sessions killed. Counters reset on reboot / iptables flush. If iptables is blocked on the VPS, the quota is saved but cannot be enforced — the script warns about this instead of failing.
-- **SSH banner:** static banner (`/etc/msmanager/banner.txt`, shown by sshd before login) + dynamic MOTD (`/etc/update-motd.d/99-msmanager`, shows expiry/quota on interactive login). Enable / Show / Edit / Disable from the SSH Banner menu. Requires openssh-server (installed automatically if missing).
 | 4. System Info | OS, VPS IP, uptime, user count, service status. |
 | 5. Backup | `users.db` + license cache + SlowDNS keys → `/root/msmanager-backup-*.tar.gz` |
 | 6./7. License | Show current key/expiry, change key. |
